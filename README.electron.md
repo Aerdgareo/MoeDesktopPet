@@ -1,10 +1,10 @@
-# DesktopPetWeb · Electron 外壳
+# MoeDesktopPet · Electron 外壳
 
 跨平台桌面宠物应用的外壳层。本目录承载 Electron 主进程与根 `package.json`，负责创建
 **透明、无边框、置顶、铺满主显示器工作区、鼠标逐区穿透** 的窗口，并加载前端 `web/index.html`。
 
 > 前端（`web/`）与本外壳解耦、可独立调试；外壳不包含任何业务 UI。
-> Tauri 外壳已拆分到独立工程 **`D:\ICT\DesktopPetTauri`**（自带一份 `web/` 副本，自包含）。
+> Tauri 外壳已拆分到独立工程 **`D:\ICT\MoeDesktopPet\MoeDesktopPet-Tauri`**（自带一份 `web/` 副本，自包含）。
 
 ## 目录结构
 
@@ -163,7 +163,7 @@ const list  = await bridge.getModelList();  // → [{ id, name, url, type }] 或
 
 ```
 <安装目录>/
-├── DesktopPetWeb.exe
+├── MoeDesktopPet.exe
 ├── resources/app.asar      # 前端与外壳代码（不含模型）
 └── models/                 # ← 外部模型目录（可手动增删）
     ├── models.json         # 清单：{ id?, name?, url, type? }，url 相对本目录

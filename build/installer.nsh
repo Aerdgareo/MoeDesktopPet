@@ -1,5 +1,5 @@
 ; ============================================================================
-; DesktopPetLite 自定义 NSIS 安装/卸载逻辑（electron-builder 的 nsis.include）
+; MoeDesktopPet 自定义 NSIS 安装/卸载逻辑（electron-builder 的 nsis.include）
 ;
 ; 注意：本文件在模板 include 之前被插入，若用到 ${If}/${FileExists} 等，
 ;       需在此处自行 include LogicLib / FileFunc。
@@ -16,7 +16,7 @@
 !include "FileFunc.nsh"
 
 ; ---------------------------------------------------------------------------
-; 默认安装目录：默认 D:\DesktopPet（D 盘不存在回退 C:\DesktopPet）
+; 默认安装目录：默认 D:\MoeDesktopPet（D 盘不存在回退 C:\MoeDesktopPet）
 ;   · GUI：在目录页 PRE（PetDirPagePre）里设置（位于“安装模式页”之后，才不会被覆盖）
 ;   · 静默：customInit 仅在 $INSTDIR 为空时兜底；
 ;           —— 绝不覆盖 NSIS 由命令行 /D 预设的值（NSIS 会消费 /D 并从 $CMDLINE 移除，
@@ -25,9 +25,9 @@
 !macro customInit
   ${If} $INSTDIR == ""
     ${If} ${FileExists} "D:\*.*"
-      StrCpy $INSTDIR "D:\DesktopPet"
+      StrCpy $INSTDIR "D:\MoeDesktopPet"
     ${Else}
-      StrCpy $INSTDIR "C:\DesktopPet"
+      StrCpy $INSTDIR "C:\MoeDesktopPet"
     ${EndIf}
   ${EndIf}
 !macroend
@@ -42,11 +42,11 @@ Var PetDirDefaulted
 Function PetDirPagePre
   ${If} $PetDirDefaulted != "1"
     StrCpy $PetDirDefaulted "1"
-    ; 需求：向导默认目录固定为 D:\DesktopPet（用户仍可修改）
+    ; 需求：向导默认目录固定为 D:\MoeDesktopPet（用户仍可修改）
     ${If} ${FileExists} "D:\*.*"
-      StrCpy $INSTDIR "D:\DesktopPet"
+      StrCpy $INSTDIR "D:\MoeDesktopPet"
     ${Else}
-      StrCpy $INSTDIR "C:\DesktopPet"
+      StrCpy $INSTDIR "C:\MoeDesktopPet"
     ${EndIf}
   ${EndIf}
 FunctionEnd
@@ -56,9 +56,9 @@ FunctionEnd
 ; 安装完成后记录安装位置（供“模型安装包”自动定位）
 ; ---------------------------------------------------------------------------
 !macro customInstall
-  WriteRegStr HKCU "Software\DesktopPet" "InstallDir" "$INSTDIR"
+  WriteRegStr HKCU "Software\MoeDesktopPet" "InstallDir" "$INSTDIR"
   ClearErrors
-  WriteRegStr HKLM "Software\DesktopPet" "InstallDir" "$INSTDIR"
+  WriteRegStr HKLM "Software\MoeDesktopPet" "InstallDir" "$INSTDIR"
 !macroend
 
 ; ---------------------------------------------------------------------------
@@ -85,7 +85,7 @@ FunctionEnd
 ; ---------------------------------------------------------------------------
 !macro PetScheduleCleanup
   ClearErrors
-  FileOpen $9 "$TEMP\DesktopPetLite-cleanup.vbs" w
+  FileOpen $9 "$TEMP\MoeDesktopPet-cleanup.vbs" w
   ; 注意：NSIS 以逗号分隔参数，凡含逗号的行必须整体用双引号包裹；内层引号转义为 $\"
   FileWrite $9 "Set fso = CreateObject($\"Scripting.FileSystemObject$\")$\r$\n"
   FileWrite $9 "Set sh = CreateObject($\"WScript.Shell$\")$\r$\n"
@@ -99,7 +99,7 @@ FunctionEnd
   FileWrite $9 "Loop$\r$\n"
   FileWrite $9 "fso.DeleteFile WScript.ScriptFullName$\r$\n"
   FileClose $9
-  Exec '"$SYSDIR\wscript.exe" "$TEMP\DesktopPetLite-cleanup.vbs"'
+  Exec '"$SYSDIR\wscript.exe" "$TEMP\MoeDesktopPet-cleanup.vbs"'
 !macroend
 
 ; 卸载初始化阶段：仅尽力结束残留进程
@@ -127,9 +127,9 @@ FunctionEnd
   RMDir "$INSTDIR"
 
   ; 清理本安装器写入的注册表键
-  DeleteRegKey HKCU "Software\DesktopPet"
+  DeleteRegKey HKCU "Software\MoeDesktopPet"
   ClearErrors
-  DeleteRegKey HKLM "Software\DesktopPet"
+  DeleteRegKey HKLM "Software\MoeDesktopPet"
 
   !insertmacro PetScheduleCleanup
 !macroend

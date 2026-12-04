@@ -1,4 +1,4 @@
-# DesktopPetWeb · 跨平台桌面宠物
+# MoeDesktopPet · 跨平台桌面宠物
 
 一个基于 **Electron + Web(pixi-live2d-display)** 的桌面宠物：透明、无边框、置顶、鼠标逐区穿透，
 支持 **Live2D Cubism 2 代（`.moc`）与 4 代（`.moc3`）** 模型，可视线跟随、拖拽、点击反应、待机动作，
@@ -16,11 +16,11 @@
 
 | 平台 | 安装包 | 使用方式 |
 |---|---|---|
-| Windows（x64） | `DesktopPetWeb.Setup.x.y.z.x64.exe`（**Inno Setup**） | 64 位 Windows 10/11（主流）；默认 `D:\DesktopPet`，可自选目录 |
-| Windows（x86） | `DesktopPetWeb.Setup.x.y.z.x86.exe`（**Inno Setup**） | 32 位 Windows（老设备） |
-| Linux | `DesktopPetWeb-x.y.z.AppImage` / `desktop-pet-web_x.y.z_amd64.deb` | AppImage：`chmod +x` 后直接运行；deb：`sudo dpkg -i xxx.deb` |
-| macOS（Apple 芯片） | `DesktopPetWeb-x.y.z-arm64.dmg` | 打开 dmg，将 App 拖入「应用程序」 |
-| macOS（Intel） | `DesktopPetWeb-x.y.z.dmg` | 同上 |
+| Windows（x64） | `MoeDesktopPet.Setup.x.y.z.x64.exe`（**Inno Setup**） | 64 位 Windows 10/11（主流）；默认 `D:\MoeDesktopPet`，可自选目录 |
+| Windows（x86） | `MoeDesktopPet.Setup.x.y.z.x86.exe`（**Inno Setup**） | 32 位 Windows（老设备） |
+| Linux | `MoeDesktopPet-x.y.z.AppImage` / `moe-desktop-pet-web_x.y.z_amd64.deb` | AppImage：`chmod +x` 后直接运行；deb：`sudo dpkg -i xxx.deb` |
+| macOS（Apple 芯片） | `MoeDesktopPet-x.y.z-arm64.dmg` | 打开 dmg，将 App 拖入「应用程序」 |
+| macOS（Intel） | `MoeDesktopPet-x.y.z.dmg` | 同上 |
 
 > 同一个 Release 还附带**模型安装包 `DesktopPetModels-Setup.exe`**（内含一批 Live2D 模型）。
 
@@ -56,7 +56,7 @@
 - 设置面板：缩放（10%–300%）、模型切换、表情/动作选择、置顶/穿透、导入模型、退出
 - **全屏雨效**：小雨 / 中雨 / 大雨 / 雷雨四档（雷雨档含闪电），**雨声音效可独立开关**；雨层不拦截鼠标，配置持久化
 - 系统托盘：显示/隐藏、置顶、开机自启、退出
-- Windows 安装器：默认安装到 `D:\DesktopPet`；模型可提取到**安装目录外部 `models/`** 便于增删
+- Windows 安装器：默认安装到 `D:\MoeDesktopPet`；模型可提取到**安装目录外部 `models/`** 便于增删
 
 ## 模型
 本仓库**随附一组角色模型**（位于 `web/models/`，共 24 个，已在 `web/models/models.json` 登记；**版权归各自原作者**，许可与再分发要求详见 [`THIRD-PARTY-NOTICES.md`](THIRD-PARTY-NOTICES.md)）。此外仍可通过应用内「外部模型文件夹」加载任意磁盘位置的模型。

@@ -13,15 +13,42 @@
  *  - 数据真源为后端 config.json（经 bridge 读取），**禁止**把路径写入 localStorage；
  *    本模块仅在内存里保留最近一次读取结果用于显示，销毁后即丢弃。
  *  - 样式依赖设置面板注入的 .pet-* 类（settingsPanel.ensureStyle），本文件不重复注入样式。
+ *
+ * i18n（R14.2）：静态/动态文案均经 `general.importRoot.*` 消息表渲染；
+ * 语言变化时按当前路径重新渲染，避免英文界面残留中文。
  */
 
-const DEFAULT_PATH_TEXT = '默认（程序目录 models/）';
-const BTN_PICK_UNSET = '选择模型存放目录';
-const BTN_PICK_SET = '更改模型存放目录';
-const BTN_CLEAR = '恢复默认';
-const HINT_UNSET = '未设置：导入的模型将保存到程序目录 models/';
-const HINT_SET = '导入的模型将保存到该目录下的子文件夹';
-const HINT_UNSUPPORTED = '当前外壳不支持设置模型存放目录';
+import { t, applyI18n, onLanguageChange } from '../i18n/index.js';
+import './i18n.general.js';
+
+/** 内置中文回退（i18n 缺失 / 取词异常时使用） */
+const TEXT = Object.freeze({
+  title: '模型存放目录',
+  defaultPath: '默认（程序目录 models/）',
+  pickUnset: '选择模型存放目录',
+  pickSet: '更改模型存放目录',
+  clear: '恢复默认',
+  hintUnset: '未设置：导入的模型将保存到程序目录 models/',
+  hintSet: '导入的模型将保存到该目录下的子文件夹',
+  hintUnsupported: '当前外壳不支持设置模型存放目录'
+});
+
+/**
+ * 防御式取词：缺失时回退内置中文。
+ * @param {string} key
+ * @param {string} fallback
+ * @param {Record<string, string|number>} [params]
+ * @returns {string}
+ */
+function tr(key, fallback, params) {
+  try {
+    const value = t(key, params);
+    if (typeof value === 'string' && value && value !== key) return value;
+  } catch (_) {
+    /* i18n 核心异常时回退内置文案 */
+  }
+  return fallback;
+}
 
 /** 创建带类名与文本的元素 */
 function el(tag, className, text) {
@@ -64,7 +91,7 @@ export function createImportRootPanel(deps) {
   const onChanged = typeof cfg.onChanged === 'function' ? cfg.onChanged : null;
 
   const capabilities = (bridge && bridge.capabilities) || {};
-  // 模型存放目录能力由外壳提供：Electron 经 preload IPC、Tauri 经 invoke 提供；浏览器不支持 → 置灰降级
+  // 仅 Tauri 外壳提供模型存放目录命令；Electron / 浏览器着色为「不支持」
   const supported = capabilities.importRoot === true;
 
   // ---------------- DOM 结构 ----------------
@@ -73,25 +100,28 @@ export function createImportRootPanel(deps) {
   root.dataset.role = 'import-root-section';
 
   const row = el('div', 'pet-row');
-  row.appendChild(el('span', 'pet-label', '模型存放目录'));
+  const titleEl = el('span', 'pet-label', tr('general.importRoot.title', TEXT.title));
+  titleEl.setAttribute('data-i18n', 'general.importRoot.title');
+  row.appendChild(titleEl);
 
-  const pathEl = el('span', 'pet-value pet-path', DEFAULT_PATH_TEXT);
+  const defaultPathText = tr('general.importRoot.defaultPath', TEXT.defaultPath);
+  const pathEl = el('span', 'pet-value pet-path', defaultPathText);
   pathEl.dataset.role = 'import-root-path';
-  pathEl.title = DEFAULT_PATH_TEXT;
+  pathEl.title = defaultPathText;
   row.appendChild(pathEl);
 
-  const pickBtn = el('button', 'pet-btn', BTN_PICK_UNSET);
+  const pickBtn = el('button', 'pet-btn', tr('general.importRoot.pickUnset', TEXT.pickUnset));
   pickBtn.type = 'button';
   pickBtn.dataset.role = 'import-root-pick';
-  pickBtn.title = '选择导入模型的保存目录';
+  pickBtn.title = tr('general.importRoot.pickTitle', '选择导入模型的保存目录');
 
-  const clearBtn = el('button', 'pet-btn', BTN_CLEAR);
+  const clearBtn = el('button', 'pet-btn', tr('general.importRoot.clear', TEXT.clear));
   clearBtn.type = 'button';
   clearBtn.dataset.role = 'import-root-clear';
-  clearBtn.title = '清除自定义导入目录，恢复默认落点';
+  clearBtn.title = tr('general.importRoot.clearTitle', '清除自定义导入目录，恢复默认落点');
   clearBtn.hidden = true;
 
-  const statusEl = el('div', 'pet-status', HINT_UNSET);
+  const statusEl = el('div', 'pet-status', tr('general.importRoot.hintUnset', TEXT.hintUnset));
 
   root.appendChild(row);
   root.appendChild(pickBtn);
@@ -102,8 +132,9 @@ export function createImportRootPanel(deps) {
     // 外壳不支持：置灰并说明原因，避免「按钮可点却空操作」
     pickBtn.disabled = true;
     clearBtn.disabled = true;
-    pickBtn.title = HINT_UNSUPPORTED;
-    clearBtn.title = HINT_UNSUPPORTED;
+    const unsupported = tr('general.importRoot.hintUnsupported', TEXT.hintUnsupported);
+    pickBtn.title = unsupported;
+    clearBtn.title = unsupported;
   }
 
   // ---------------- 内部状态 ----------------
@@ -139,13 +170,19 @@ export function createImportRootPanel(deps) {
    */
   function applyPath(path) {
     currentPath = typeof path === 'string' && path.trim().length > 0 ? path : null;
+    const defaultPathText = tr('general.importRoot.defaultPath', TEXT.defaultPath);
+    const pickTitle = tr('general.importRoot.pickTitle', '选择导入模型的保存目录');
+    const clearTitle = tr('general.importRoot.clearTitle', '清除自定义导入目录，恢复默认落点');
 
     if (!supported) {
-      pathEl.textContent = DEFAULT_PATH_TEXT;
-      pathEl.title = DEFAULT_PATH_TEXT;
-      pickBtn.textContent = BTN_PICK_UNSET;
+      pathEl.textContent = defaultPathText;
+      pathEl.title = defaultPathText;
+      pickBtn.textContent = tr('general.importRoot.pickUnset', TEXT.pickUnset);
+      pickBtn.title = tr('general.importRoot.hintUnsupported', TEXT.hintUnsupported);
+      clearBtn.textContent = tr('general.importRoot.clear', TEXT.clear);
+      clearBtn.title = tr('general.importRoot.hintUnsupported', TEXT.hintUnsupported);
       clearBtn.hidden = true;
-      statusEl.textContent = HINT_UNSUPPORTED;
+      statusEl.textContent = tr('general.importRoot.hintUnsupported', TEXT.hintUnsupported);
       return;
     }
 
@@ -153,17 +190,23 @@ export function createImportRootPanel(deps) {
       pathEl.textContent = currentPath;
       // 长路径由 .pet-path 单行省略，完整路径经 title 展示
       pathEl.title = currentPath;
-      pickBtn.textContent = BTN_PICK_SET;
+      pickBtn.textContent = tr('general.importRoot.pickSet', TEXT.pickSet);
+      pickBtn.title = pickTitle;
+      clearBtn.textContent = tr('general.importRoot.clear', TEXT.clear);
+      clearBtn.title = clearTitle;
       clearBtn.hidden = false;
-      statusEl.textContent = HINT_SET;
+      statusEl.textContent = tr('general.importRoot.hintSet', TEXT.hintSet);
       return;
     }
 
-    pathEl.textContent = DEFAULT_PATH_TEXT;
-    pathEl.title = DEFAULT_PATH_TEXT;
-    pickBtn.textContent = BTN_PICK_UNSET;
+    pathEl.textContent = defaultPathText;
+    pathEl.title = defaultPathText;
+    pickBtn.textContent = tr('general.importRoot.pickUnset', TEXT.pickUnset);
+    pickBtn.title = pickTitle;
+    clearBtn.textContent = tr('general.importRoot.clear', TEXT.clear);
+    clearBtn.title = clearTitle;
     clearBtn.hidden = true;
-    statusEl.textContent = HINT_UNSET;
+    statusEl.textContent = tr('general.importRoot.hintUnset', TEXT.hintUnset);
   }
 
   /** 通知宿主「值已变化」（例如刷新模型列表）；回调异常只记录，不影响面板可用性 */
@@ -214,7 +257,7 @@ export function createImportRootPanel(deps) {
   async function handlePick() {
     if (destroyed || !supported || inFlight) return;
     if (!bridge || typeof bridge.pickImportRoot !== 'function') {
-      publishStatus(HINT_UNSUPPORTED);
+      publishStatus(tr('general.importRoot.hintUnsupported', TEXT.hintUnsupported));
       return;
     }
 
@@ -227,7 +270,7 @@ export function createImportRootPanel(deps) {
     } catch (err) {
       console.warn('[importRootPanel] 选择模型存放目录失败:', err);
       // 失败时保留既有显示（以配置为准），仅提示原因
-      publishStatus('设置模型存放目录失败：' + toErrorMessage(err));
+      publishStatus(tr('general.importRoot.pickFailed', '设置模型存放目录失败：{error}', { error: toErrorMessage(err) }));
     } finally {
       inFlight = false;
     }
@@ -242,7 +285,7 @@ export function createImportRootPanel(deps) {
   async function handleClear() {
     if (destroyed || !supported || inFlight) return;
     if (!bridge || typeof bridge.clearImportRoot !== 'function') {
-      publishStatus(HINT_UNSUPPORTED);
+      publishStatus(tr('general.importRoot.hintUnsupported', TEXT.hintUnsupported));
       return;
     }
 
@@ -253,7 +296,7 @@ export function createImportRootPanel(deps) {
       ok = true;
     } catch (err) {
       console.warn('[importRootPanel] 恢复默认导入位置失败:', err);
-      publishStatus('恢复默认导入位置失败：' + toErrorMessage(err));
+      publishStatus(tr('general.importRoot.clearFailed', '恢复默认导入位置失败：{error}', { error: toErrorMessage(err) }));
     } finally {
       inFlight = false;
     }
@@ -267,6 +310,14 @@ export function createImportRootPanel(deps) {
   function destroy() {
     if (destroyed) return;
     destroyed = true;
+    if (typeof unsubscribeLanguage === 'function') {
+      try {
+        unsubscribeLanguage();
+      } catch (err) {
+        console.warn('[importRootPanel] 取消语言订阅失败:', err);
+      }
+      unsubscribeLanguage = null;
+    }
     pickBtn.removeEventListener('click', handlePick);
     clearBtn.removeEventListener('click', handleClear);
     currentPath = null;
@@ -274,7 +325,22 @@ export function createImportRootPanel(deps) {
     else if (typeof root.remove === 'function') root.remove();
   }
 
-  // ---------------- 事件绑定与初始渲染 ----------------
+  // ---------------- 事件绑定与 i18n 订阅 ----------------
+
+  /** 语言变化：重译标题/按钮/提示（按最近一次路径重绘） */
+  function refreshLocalized() {
+    if (destroyed) return;
+    applyI18n(root);
+    applyPath(currentPath);
+  }
+
+  let unsubscribeLanguage = null;
+  try {
+    unsubscribeLanguage = onLanguageChange(() => refreshLocalized());
+  } catch (err) {
+    console.warn('[importRootPanel] 订阅语言变化失败:', err);
+    unsubscribeLanguage = null;
+  }
 
   pickBtn.addEventListener('click', handlePick);
   clearBtn.addEventListener('click', handleClear);

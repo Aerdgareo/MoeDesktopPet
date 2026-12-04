@@ -1,0 +1,61 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta http-equiv="X-UA-Compatible" content="IE=edge" />
+  <!-- 透明悬浮窗：仅深色圆角输入条，背景保持透明（窗口 transparent + decorations=false） -->
+  <meta name="color-scheme" content="dark" />
+  <title>MoeDesktopPet · 聊天</title>
+  <!-- 输入条样式（紧凑 560x104 适配；html/body 透明无滚动） -->
+  <link rel="stylesheet" href="./src/chat/inputBar.css" />
+</head>
+<body>
+  <!--
+    输入条根：form 承载整体（可拖动）。
+    - Electron：拖动由 CSS `-webkit-app-region: drag` 提供（见 inputBar.css）。
+    - Tauri（WebView2 不识别 -webkit-app-region）：拖动由 `data-tauri-drag-region` 提供；
+      仅有带该属性的元素可拖，textarea/button/status 不带该属性，保持可输入/可点击。
+    - Enter 发送 / Shift+Enter 换行 / Esc 关闭由 inputBar.js 接管。
+  -->
+  <form
+    id="pet-chat-input-bar"
+    data-role="chat-input-bar"
+    data-tauri-drag-region
+    autocomplete="off"
+    novalidate>
+    <!--
+      文本输入：单行起步、auto 高度；Enter 发送 / Shift+Enter 换行（由 JS 处理）。
+      placeholder 为静态兜底（对Moe说点什么…），运行时会按 `chat.petName` + 当前语言刷新
+      （C-CHAT-INPUT-UI@2 / R8）：中文「对{Petname}说点什么…」、英文「Say something to {Petname}…」。
+    -->
+    <textarea
+      id="pet-chat-input-text"
+      data-role="chat-input-text"
+      rows="1"
+      maxlength="4000"
+      placeholder="对Moe说点什么…"
+      aria-label="聊天输入"
+      spellcheck="false"></textarea>
+    <!-- 发送：发送中禁用，收到结果后恢复；文本/辅助标签由 i18n 的 data-i18n 在语言切换时更新 -->
+    <button
+      type="button"
+      data-role="chat-input-send"
+      data-i18n="chatInput.send"
+      data-i18n-aria-label="chatInput.send"
+      aria-label="发送">发送</button>
+    <!-- 关闭：关闭独立的输入条窗口（不影响桌宠与设置窗口） -->
+    <button
+      type="button"
+      data-role="chat-input-close"
+      data-i18n-aria-label="chatInput.close"
+      data-i18n-title="chatInput.close"
+      aria-label="关闭输入条">×</button>
+    <!-- 状态区：发送中… / 等待回复… / 已发送 / 脱敏错误（aria-live 播报；文案由 inputBar.js 按 i18n 渲染） -->
+    <div data-role="chat-input-status" aria-live="polite"></div>
+  </form>
+
+  <!-- 入口（ESM）：模块内动态 import ../bridge.js 与 ../i18n/index.js，缺失能力时安全降级 -->
+  <script type="module" src="./src/chat/inputBar.js"></script>
+</body>
+</html>

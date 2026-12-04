@@ -1,6 +1,6 @@
 # 发布指南（RELEASE）
 
-> 本文档描述 **DesktopPetWeb** 的正式发布流程：如何打 tag 触发 CI，以及如何让 **同一次 GitHub Release 承载“两个附件”**。
+> 本文档描述 **MoeDesktopPet** 的正式发布流程：如何打 tag 触发 CI，以及如何让 **同一次 GitHub Release 承载“两个附件”**。
 
 ---
 
@@ -50,9 +50,9 @@ git push origin v1.0.0
 
 | 平台（runner） | electron-builder 目标 | 典型产物文件名 | 是否自动进 Release |
 |---|---|---|---|
-| `windows-latest` | `--win nsis` | `DesktopPetWeb Setup 1.0.0.exe` | ✅ 自动 |
-| `macos-latest` | `--mac dmg` | `DesktopPetWeb-1.0.0.dmg` | ✅ 自动 |
-| `ubuntu-latest` | `--linux AppImage deb` | `DesktopPetWeb-1.0.0.AppImage`、`desktop-pet-web_1.0.0_amd64.deb` | ✅ 自动 |
+| `windows-latest` | `--win nsis` | `MoeDesktopPet Setup 1.0.0.exe` | ✅ 自动 |
+| `macos-latest` | `--mac dmg` | `MoeDesktopPet-1.0.0.dmg` | ✅ 自动 |
+| `ubuntu-latest` | `--linux AppImage deb` | `MoeDesktopPet-1.0.0.AppImage`、`moe-desktop-pet-web_1.0.0_amd64.deb` | ✅ 自动 |
 
 > Workflow 中 `files: artifacts/**/*` 会覆盖上述**全部**平台产物，并汇总到**同一个** Release。
 > 中间文件（`*.blockmap`、`latest-linux.yml`、`builder-debug.yml` 等）不会被上传。
@@ -64,7 +64,7 @@ git push origin v1.0.0
 模型安装包文件名固定为 **`DesktopPetModels-Setup.exe`**，本地生成位置通常为：
 
 ```
-D:\ICT\DesktopPetModels\DesktopPetModels-Setup.exe
+D:\ICT\MoeDesktopPet\MoeDesktopPet-Models\DesktopPetModels-Setup.exe
 ```
 
 > 该包的构建脚本（本地、离线）在 `DesktopPetModels/` 目录（如 `build-models-installer.cmd`），**不属于本发布仓库**，也不会被提交。
@@ -94,13 +94,13 @@ gh auth login
 
 ```bash
 # 语法：gh release upload <tag> <file...> [--repo <owner/repo>] [--clobber]
-gh release upload v1.0.0 "D:/ICT/DesktopPetModels/DesktopPetModels-Setup.exe" \
+gh release upload v1.0.0 "D:/ICT/MoeDesktopPet/MoeDesktopPet-Models/DesktopPetModels-Setup.exe" \
   --repo Aerdgareo/DesktopPetWeb
 ```
 
 - 若同名 asset 已存在，加 `--clobber` 覆盖：
   ```bash
-  gh release upload v1.0.0 "D:/ICT/DesktopPetModels/DesktopPetModels-Setup.exe" --clobber
+  gh release upload v1.0.0 "D:/ICT/MoeDesktopPet/MoeDesktopPet-Models/DesktopPetModels-Setup.exe" --clobber
   ```
 - 校验上传结果：
   ```bash
@@ -108,7 +108,7 @@ gh release upload v1.0.0 "D:/ICT/DesktopPetModels/DesktopPetModels-Setup.exe" \
   ```
 - 也可在 **CI 之外**用 API/脚本上传；但**不要**把模型包提交进 git 历史。
 
-> Windows 路径在 git-bash 下也可写成 `D:\ICT\DesktopPetModels\DesktopPetModels-Setup.exe`（引号包裹）。GitHub 单个 Release 附件上限为 **2 GB**，189 MB 完全满足。
+> Windows 路径在 git-bash 下也可写成 `D:\ICT\MoeDesktopPet\MoeDesktopPet-Models\DesktopPetModels-Setup.exe`（引号包裹）。GitHub 单个 Release 附件上限为 **2 GB**，189 MB 完全满足。
 
 ---
 

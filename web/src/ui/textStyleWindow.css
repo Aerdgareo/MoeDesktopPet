@@ -1,0 +1,249 @@
+/**
+ * textStyleWindow.css —— 「文字样式」独立窗「专属」样式（text-style.html）
+ *
+ * 皮肤契约：本窗与设置窗共用同一套皮肤
+ *   - text-style.html 先 link `./src/settings/settings.css`（提供 :root / data-theme
+ *     两套色板变量、settings-header / settings-sidebar / settings-nav-item /
+ *     settings-panel / settings-footer / settings-theme-btn / visually-hidden 等）；
+ *   - 本文件只保留「文字样式专属」组件（颜色控件、range、select、预览、操作区、
+ *     更新三态、状态行），所有颜色一律引用 settings.css 的基础变量（带 fallback），
+ *     因此随 data-theme 自动切换，且不重复定义布局/皮肤，避免类冲突。
+ *
+ * 主题：settings.css 已定义 `:root`（深色）与 `:root[data-theme="beige"]`（米色），
+ *       本文件不再定义任何主题变量或 html/body 基础样式。
+ */
+
+/* ============================================================
+ * 外观字段（颜色 / 字号 / 描边 / 字体）
+ * ============================================================ */
+.ts-block {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+/* 区块间分隔：非首块加顶部分隔线（settings-panel 已提供 gap:12px） */
+.ts-block + .ts-block {
+  padding-top: 12px;
+  border-top: 1px solid var(--border, rgba(255, 255, 255, 0.12));
+}
+
+.ts-section__title {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-dim, #9aa0b3);
+}
+
+.ts-field {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.ts-field__label {
+  flex: 0 0 92px;
+  color: var(--text-dim, #9aa0b3);
+  font-size: 13px;
+}
+
+.ts-input-color {
+  width: 46px;
+  height: 30px;
+  padding: 2px;
+  border: 1px solid var(--input-border, rgba(255, 255, 255, 0.18));
+  border-radius: 7px;
+  background: var(--input-bg, rgba(0, 0, 0, 0.28));
+  cursor: pointer;
+}
+
+.ts-range {
+  flex: 1 1 auto;
+  accent-color: var(--accent, #5b9dff);
+  cursor: pointer;
+}
+
+.ts-range-value {
+  flex: 0 0 58px;
+  text-align: right;
+  color: var(--text, #e8e8f0);
+  font-variant-numeric: tabular-nums;
+}
+
+.ts-select {
+  flex: 1 1 auto;
+  height: 30px;
+  padding: 0 10px;
+  border: 1px solid var(--input-border, rgba(255, 255, 255, 0.18));
+  border-radius: 7px;
+  background: var(--input-bg, rgba(0, 0, 0, 0.28));
+  color: var(--text, #e8e8f0);
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.ts-select:focus,
+.ts-input-color:focus,
+.ts-range:focus,
+.ts-btn:focus,
+.ts-export-format:focus {
+  outline: none;
+  border-color: var(--focus-ring, rgba(91, 157, 255, 0.55));
+  box-shadow: 0 0 0 2px var(--focus-ring, rgba(91, 157, 255, 0.55));
+}
+
+.ts-font-hint {
+  margin: 0;
+  font-size: 12px;
+  color: var(--text-dim, #9aa0b3);
+}
+
+.ts-font-hint[hidden] {
+  display: none;
+}
+
+/* ============================================================
+ * 预览：黑边白字演示（与主窗气泡同式，具体参数由 JS 写入）
+ * ============================================================ */
+.ts-preview {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 110px;
+  padding: 16px;
+  border-radius: 10px;
+  border: 1px dashed var(--border, rgba(255, 255, 255, 0.12));
+  background: var(--surface-sunken, rgba(0, 0, 0, 0.22));
+  overflow: hidden;
+}
+
+.ts-preview__text {
+  max-width: 100%;
+  text-align: center;
+  white-space: pre-wrap;
+  word-break: break-word;
+  /* 具体字体/字号/内外色/描边由 JS 写入，默认黑边白字 */
+  color: #ffffff;
+  font-family: "Microsoft YaHei", sans-serif;
+  font-size: 16px;
+  font-weight: 600;
+  line-height: 1.35;
+}
+
+/* ============================================================
+ * 操作区 / 按钮 / 导出（与设置窗同色板）
+ * ============================================================ */
+.ts-actions {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+.ts-actions--stack {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
+}
+
+.ts-btn {
+  height: 32px;
+  padding: 0 16px;
+  border-radius: 8px;
+  border: 1px solid var(--border, rgba(255, 255, 255, 0.12));
+  background: var(--btn-bg, rgba(255, 255, 255, 0.10));
+  color: var(--text, #e8e8f0);
+  font-size: 13px;
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+
+.ts-btn:hover {
+  background: var(--btn-bg-hover, rgba(255, 255, 255, 0.18));
+}
+
+.ts-btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.ts-btn--primary {
+  background: var(--accent, #5b9dff);
+  border-color: var(--accent, #5b9dff);
+  color: #ffffff;
+}
+
+.ts-btn--primary:hover {
+  filter: brightness(1.05);
+}
+
+.ts-btn[hidden] {
+  display: none;
+}
+
+.ts-export-format__label {
+  color: var(--text-dim, #9aa0b3);
+  font-size: 12px;
+}
+
+.ts-export-format {
+  height: 32px;
+  padding: 0 8px;
+  border-radius: 8px;
+  border: 1px solid var(--border, rgba(255, 255, 255, 0.12));
+  background: var(--input-bg, rgba(0, 0, 0, 0.28));
+  color: var(--text, #e8e8f0);
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.ts-export-format:focus {
+  outline: 2px solid var(--accent, #5b9dff);
+  outline-offset: 1px;
+}
+
+/* ============================================================
+ * 关于页 / 更新状态
+ * ============================================================ */
+.ts-about__desc {
+  margin: 0;
+  color: var(--text-dim, #9aa0b3);
+  font-size: 13px;
+  line-height: 1.6;
+}
+
+.ts-update-status {
+  min-height: 18px;
+  font-size: 12px;
+  color: var(--text-dim, #9aa0b3);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.ts-update-status[data-state="ok"] {
+  color: var(--ok, #4ec97a);
+}
+
+.ts-update-status[data-state="error"] {
+  color: var(--error, #ff6b6b);
+}
+
+/* ============================================================
+ * 页脚状态行（置于 settings-footer 内，沿用其次要文字样式）
+ * ============================================================ */
+.ts-status {
+  flex: 1 1 100%;
+  min-height: 18px;
+  font-size: 12px;
+  color: var(--text-dim, #9aa0b3);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.ts-status[data-state="ok"] {
+  color: var(--ok, #4ec97a);
+}
+
+.ts-status[data-state="error"] {
+  color: var(--error, #ff6b6b);
+}

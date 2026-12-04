@@ -62,7 +62,7 @@
 - **`thunder.wav`：项目内自制，CC0-1.0**
   - **来源**：无外部来源，由 `scripts/generate-rain-audio.mjs`（Node，无第三方依赖，固定随机种子
     `0x7e3b9f21`）程序化合成，**不包含任何外部采样、循环包或第三方录音片段**。
-  - **作者**：DesktopPetWeb 项目组（本项目自行合成）。
+  - **作者**：MoeDesktopPet 项目组（本项目自行合成）。
   - **许可**：**CC0-1.0**（CC0 1.0 Universal，公共领域贡献宣告）
     <https://creativecommons.org/publicdomain/zero/1.0/legalcode.zh-Hans>；
     本项目据此放弃对该文件的全部著作权及相关邻接权，任何人可无条件使用、修改与再分发。

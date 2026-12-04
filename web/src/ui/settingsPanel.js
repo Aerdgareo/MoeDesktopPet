@@ -10,14 +10,93 @@
  * 能力项：缩放滑条、模型切换列表、置顶开关、穿透开关、导入模型、退出、关闭。
  *
  * 区块挂载（本文件只做「创建 + 挂载 + 透传」，区块内部逻辑在各自模块）：
- *  - ui/rainPanel.js       雨效（T7）
- *  - ui/effectsPanel.js    其他全屏特效（下雪/樱花/群星/音符；排在雨效区块之后）
- *  - ui/instancePanel.js   已显示模型（T8）
- *  - ui/importRootPanel.js 模型存放目录（T2）
+ *  - ui/globalEffectsPanel.js 全局特效（雨/无/雪/樱花/群星/音符 单一入口，R2）
+ *  - ui/instancePanel.js      已显示模型（T8）
+ *  - ui/importRootPanel.js    模型存放目录（T2）
+ * 旧 ui/rainPanel.js / ui/effectsPanel.js 保留文件但通用页不再挂载（C-GLOBAL-EFFECTS-PANEL@1）。
  * 另：模型条目提供「＋以新实例显示」（调用 deps.onAddInstance）。
  */
 
+// 入口注册通用页 general.* 消息（T2 / C-I18N@1 消费侧；幂等）。
+import './i18n.general.js';
+
 const STYLE_ID = 'pet-settings-style';
+
+/* ------------------------------------------------------------------ *
+ * i18n 消费（C-I18N@1）：对 i18n 核心做动态/防御访问。
+ *  - 静态依赖仅 './i18n.general.js'（负责 registerMessages）；
+ *  - 核心 API 用动态 import 获取，缺失/失败时所有文案回退原中文，不阻塞面板。
+ * ------------------------------------------------------------------ */
+let i18nApi = null;
+let i18nLoading = null;
+
+/** 懒加载 i18n 核心 API（模块级缓存；失败只回退，不抛错）。 */
+function loadI18n() {
+  if (i18nLoading) return i18nLoading;
+  i18nLoading = import('../i18n/index.js')
+    .then((mod) => {
+      i18nApi = mod && typeof mod === 'object' ? mod : null;
+      return i18nApi;
+    })
+    .catch((err) => {
+      console.warn(
+        '[settingsPanel] i18n 模块不可用，保留中文回退:',
+        err && err.message ? err.message : err
+      );
+      i18nApi = null;
+      return null;
+    });
+  return i18nLoading;
+}
+
+/** `{name}` 占位替换（回退文案使用；i18n 核心会自行处理其参数）。 */
+function interpolateParams(text, params) {
+  if (!params || typeof params !== 'object') return text == null ? '' : String(text);
+  return String(text == null ? '' : text).replace(/\{(\w+)\}/g, (whole, name) => (
+    Object.prototype.hasOwnProperty.call(params, name) ? String(params[name]) : whole
+  ));
+}
+
+/**
+ * 同步取词：核心未就绪 / 缺失 key / 抛错时回退中文 fallback。
+ * 永不返回 undefined，也不向 UI 抛错。
+ */
+function t(key, fallback, params) {
+  const api = i18nApi;
+  if (api && typeof api.t === 'function') {
+    try {
+      const value = api.t(key, params);
+      if (typeof value === 'string' && value && value !== key) return value;
+    } catch (err) {
+      console.warn('[settingsPanel] i18n 取词失败:', key, err);
+    }
+  }
+  return interpolateParams(fallback, params);
+}
+
+/** 对已创建子树应用 data-i18n 属性（核心缺失时安全跳过）。 */
+function applyI18nTo(rootEl) {
+  if (!rootEl || !i18nApi || typeof i18nApi.applyI18n !== 'function') return;
+  try {
+    i18nApi.applyI18n(rootEl);
+  } catch (err) {
+    console.warn('[settingsPanel] applyI18n 失败:', err);
+  }
+}
+
+/** 给元素挂 data-i18n 并写入当前（或回退）文案。 */
+function localizeText(node, key, fallback) {
+  if (!node) return;
+  node.setAttribute('data-i18n', key);
+  node.textContent = t(key, fallback);
+}
+
+/** 给元素挂 data-i18n-title（tooltip）。 */
+function localizeTitle(node, key, fallback) {
+  if (!node) return;
+  node.setAttribute('data-i18n-title', key);
+  node.title = t(key, fallback);
+}
 
 /** 注入面板专用样式（幂等） */
 function ensureStyle() {
@@ -26,6 +105,8 @@ function ensureStyle() {
   const style = document.createElement('style');
   style.id = STYLE_ID;
   style.textContent = `
+  /* 主题化（C-THEME@1.5）：颜色一律消费 --pet-* 别名（settings.css 定义），
+     第二参数保留原深色作为 fallback —— 主桌宠窗口（无主题变量）外观保持不变。 */
   .pet-panel, .pet-panel * { box-sizing: border-box; }
 
   .pet-panel {
@@ -41,12 +122,12 @@ function ensureStyle() {
     gap: 10px;
     padding: 12px 12px 14px;
     border-radius: 14px;
-    background: rgba(18, 20, 28, 0.74);
-    border: 1px solid rgba(255, 255, 255, 0.14);
+    background: var(--pet-panel-bg, rgba(18, 20, 28, 0.74));
+    border: 1px solid var(--pet-panel-border, rgba(255, 255, 255, 0.14));
     box-shadow: 0 10px 30px rgba(0, 0, 0, 0.35);
     backdrop-filter: blur(10px);
     -webkit-backdrop-filter: blur(10px);
-    color: #e8e8f0;
+    color: var(--pet-text, #e8e8f0);
     font-size: 12px;
     line-height: 1.5;
     z-index: 9998;
@@ -65,11 +146,11 @@ function ensureStyle() {
   .pet-panel__close {
     width: 22px; height: 22px; line-height: 20px; text-align: center;
     border-radius: 6px; cursor: pointer;
-    background: rgba(255, 255, 255, 0.08);
-    border: 1px solid rgba(255, 255, 255, 0.12);
-    color: #e8e8f0; font-size: 13px; padding: 0;
+    background: var(--overlay-weak, rgba(255, 255, 255, 0.08));
+    border: 1px solid var(--pet-panel-border, rgba(255, 255, 255, 0.12));
+    color: var(--pet-text, #e8e8f0); font-size: 13px; padding: 0;
   }
-  .pet-panel__close:hover { background: rgba(255, 90, 90, 0.35); }
+  .pet-panel__close:hover { background: var(--pet-danger-border, rgba(255, 90, 90, 0.35)); }
 
   .pet-section { display: flex; flex-direction: column; gap: 6px; flex: 0 0 auto; }
   /* 竖向分区内的直接子元素不参与弹性压缩（否则按钮会被压扁 → 只剩文字可点） */
@@ -77,22 +158,22 @@ function ensureStyle() {
   /* 直接位于分区内的「整行按钮」：占满宽度，整个按钮盒都可点击 */
   .pet-section > .pet-btn { width: 100%; }
   .pet-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-  .pet-label { color: #b9bccb; }
-  .pet-value { color: #e8e8f0; font-variant-numeric: tabular-nums; }
+  .pet-label { color: var(--pet-text-dim, #b9bccb); }
+  .pet-value { color: var(--pet-text, #e8e8f0); font-variant-numeric: tabular-nums; }
   /* 长路径：单行省略，避免撑破固定宽度面板（完整路径经 title 提示） */
   .pet-path { max-width: 160px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
-  .pet-range { width: 100%; accent-color: #5b9dff; }
+  .pet-range { width: 100%; accent-color: var(--accent, #5b9dff); }
 
   .pet-list {
     max-height: 168px;
     overflow-y: auto;
     border-radius: 10px;
-    border: 1px solid rgba(255, 255, 255, 0.1);
-    background: rgba(0, 0, 0, 0.18);
+    border: 1px solid var(--pet-panel-border, rgba(255, 255, 255, 0.1));
+    background: var(--surface-sunken, rgba(0, 0, 0, 0.18));
   }
   .pet-list::-webkit-scrollbar { width: 8px; }
-  .pet-list::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.22); border-radius: 4px; }
+  .pet-list::-webkit-scrollbar-thumb { background: var(--overlay-strong, rgba(255,255,255,0.22)); border-radius: 4px; }
   .pet-list::-webkit-scrollbar-track { background: transparent; }
 
   /* 模型条目行：可点区域 + 可选「删除」小按钮并排 */
@@ -100,48 +181,83 @@ function ensureStyle() {
   .pet-list__item {
     display: flex; align-items: center; justify-content: space-between; gap: 8px;
     flex: 1 1 auto; min-width: 0; padding: 7px 10px; cursor: pointer;
-    background: transparent; border: 0; color: #dfe2ec;
+    background: transparent; border: 0; color: var(--pet-text, #dfe2ec);
     font-size: 12px; text-align: left;
   }
-  .pet-list__item:hover { background: rgba(255, 255, 255, 0.07); }
-  .pet-list__item.is-active { background: rgba(91, 157, 255, 0.22); color: #fff; }
+  .pet-list__item:hover { background: var(--pet-item-hover, rgba(255, 255, 255, 0.07)); }
+  .pet-list__item.is-active {
+    background: var(--pet-item-active-bg, rgba(91, 157, 255, 0.22));
+    color: var(--pet-item-active-text, #fff);
+  }
   .pet-list__name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .pet-list__row .pet-btn--mini { flex: none; margin: 0 6px 0 4px; }
-  .pet-list__row .pet-btn--mini.is-armed { background: rgba(255, 90, 90, 0.42); }
+  .pet-list__row .pet-btn--mini.is-armed { background: var(--pet-danger-border, rgba(255, 90, 90, 0.42)); }
+  /* B3 徽标高对比配色：使用不透明底色，故文字/背景对比度只取决于自身前景/背景，
+     不受所在行（默认行/激活行 --overlay-active）影响。
+     - dark ：--pet-badge-bg #cfd8ec / --pet-badge-text #131c30 → 11.88:1
+     - beige：--pet-badge-bg #E8E0D6 / --pet-badge-text #4A3B2F → 8.21:1
+     - 外源(dark) ：--pet-badge-source-bg #ffd591 / --pet-badge-source-text #3a2a00 → 10.04:1
+     - 外源(beige)：--pet-badge-source-bg #FBF3E3 / --pet-badge-source-text #7A5A1E → 5.75:1
+     主桌宠窗口无 data-theme，落到 .pet-panel 默认（dark）取值。 */
+  .pet-panel {
+    --pet-badge-bg: #cfd8ec;
+    --pet-badge-text: #131c30;
+    --pet-badge-source-bg: #ffd591;
+    --pet-badge-source-text: #3a2a00;
+  }
+  :root[data-theme="beige"] .pet-panel {
+    --pet-badge-bg: #E8E0D6;
+    --pet-badge-text: #4A3B2F;
+    --pet-badge-source-bg: #FBF3E3;
+    --pet-badge-source-text: #7A5A1E;
+  }
   .pet-list__badge {
     flex: none; padding: 1px 6px; border-radius: 999px; font-size: 10px;
-    background: rgba(255, 255, 255, 0.1); color: #b9bccb;
+    background: var(--pet-badge-bg, #cfd8ec); color: var(--pet-badge-text, #131c30);
   }
   /* 「外源」徽标：标记该模型来自外部文件夹引用（不随程序分发、不可删除） */
   .pet-list__badge--source {
-    background: rgba(255, 190, 80, 0.18); color: #ffca7a;
+    background: var(--pet-badge-source-bg, #ffd591);
+    color: var(--pet-badge-source-text, #3a2a00);
   }
-  .pet-list__empty { padding: 10px; color: #9aa0b3; text-align: center; }
+  .pet-list__empty { padding: 10px; color: var(--pet-text-dim, #9aa0b3); text-align: center; }
 
   .pet-select {
     width: 100%; padding: 6px 8px; border-radius: 9px;
-    background: rgba(0, 0, 0, 0.28);
-    border: 1px solid rgba(255, 255, 255, 0.14);
-    color: #e8e8f0; font-size: 12px;
+    background: var(--pet-input-bg, rgba(0, 0, 0, 0.28));
+    border: 1px solid var(--pet-input-border, rgba(255, 255, 255, 0.14));
+    color: var(--pet-text, #e8e8f0); font-size: 12px;
   }
   .pet-select:disabled { opacity: 0.5; cursor: not-allowed; }
-  .pet-select option { background: #12141c; color: #e8e8f0; }
+  .pet-select option {
+    background: var(--pet-select-bg, #12141c);
+    color: var(--pet-text, #e8e8f0);
+  }
 
   .pet-switch { display: flex; align-items: center; gap: 8px; cursor: pointer; }
-  .pet-switch input { width: 15px; height: 15px; accent-color: #5b9dff; }
+  .pet-switch input { width: 15px; height: 15px; accent-color: var(--accent, #5b9dff); }
   .pet-switch[data-disabled="1"] { opacity: 0.45; cursor: not-allowed; }
 
   .pet-btn {
     flex: 1; padding: 7px 10px; border-radius: 9px; cursor: pointer;
-    background: rgba(91, 157, 255, 0.22);
-    border: 1px solid rgba(91, 157, 255, 0.45);
-    color: #e8f0ff; font-size: 12px;
+    background: var(--pet-item-active-bg, rgba(91, 157, 255, 0.22));
+    border: 1px solid var(--focus-ring, rgba(91, 157, 255, 0.45));
+    color: var(--pet-item-active-text, #e8f0ff); font-size: 12px;
     white-space: nowrap; text-align: center;
   }
-  .pet-btn:hover { background: rgba(91, 157, 255, 0.34); }
-  .pet-btn:disabled { opacity: 0.4; cursor: not-allowed; background: rgba(255,255,255,0.06); border-color: rgba(255,255,255,0.12); }
-  .pet-btn--danger { background: rgba(255, 90, 90, 0.2); border-color: rgba(255, 90, 90, 0.45); color: #ffdede; }
-  .pet-btn--danger:hover { background: rgba(255, 90, 90, 0.32); }
+  /* 悬停用亮度提亮而非固定色叠加：两种主题下均不会造成文字与底色对比度反转 */
+  .pet-btn:hover { filter: brightness(1.12); }
+  .pet-btn:disabled {
+    opacity: 0.4; cursor: not-allowed;
+    background: var(--overlay-weak, rgba(255,255,255,0.06));
+    border-color: var(--pet-panel-border, rgba(255,255,255,0.12));
+  }
+  .pet-btn--danger {
+    background: var(--pet-danger-bg, rgba(255, 90, 90, 0.2));
+    border-color: var(--pet-danger-border, rgba(255, 90, 90, 0.45));
+    color: var(--pet-danger-text, #ffdede);
+  }
+  .pet-btn--danger:hover { filter: brightness(1.15); }
   /* 行内「删除」小按钮：不参与 flex 伸展，文字不截断 */
   .pet-btn--mini { flex: none; padding: 4px 8px; font-size: 11px; border-radius: 7px; }
 
@@ -149,34 +265,34 @@ function ensureStyle() {
   .pet-extlist {
     display: flex; flex-direction: column;
     border-radius: 10px; overflow: hidden;
-    border: 1px solid rgba(255, 255, 255, 0.1);
-    background: rgba(0, 0, 0, 0.18);
+    border: 1px solid var(--pet-panel-border, rgba(255, 255, 255, 0.1));
+    background: var(--surface-sunken, rgba(0, 0, 0, 0.18));
   }
   .pet-extlist[hidden] { display: none; }
   .pet-extrow {
     display: flex; align-items: center; justify-content: space-between; gap: 8px;
     padding: 6px 8px;
   }
-  .pet-extrow + .pet-extrow { border-top: 1px solid rgba(255, 255, 255, 0.08); }
+  .pet-extrow + .pet-extrow { border-top: 1px solid var(--pet-panel-border, rgba(255, 255, 255, 0.08)); }
   .pet-extpath {
     flex: 1 1 auto; min-width: 0;
     overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-    color: #dfe2ec;
+    color: var(--pet-text, #dfe2ec);
   }
 
-  .pet-status { color: #9aa0b3; font-size: 11px; word-break: break-all; }
+  .pet-status { color: var(--pet-text-dim, #9aa0b3); font-size: 11px; word-break: break-all; }
 
   .pet-fab {
     position: fixed; right: 16px; bottom: 16px; width: 40px; height: 40px;
     border-radius: 50%; cursor: pointer; z-index: 9998;
-    background: rgba(18, 20, 28, 0.74);
-    border: 1px solid rgba(255, 255, 255, 0.16);
-    color: #e8e8f0; font-size: 18px; line-height: 1;
+    background: var(--pet-panel-bg, rgba(18, 20, 28, 0.74));
+    border: 1px solid var(--pet-panel-border, rgba(255, 255, 255, 0.16));
+    color: var(--pet-text, #e8e8f0); font-size: 18px; line-height: 1;
     backdrop-filter: blur(10px);
     -webkit-backdrop-filter: blur(10px);
     box-shadow: 0 6px 18px rgba(0, 0, 0, 0.3);
   }
-  .pet-fab:hover { background: rgba(91, 157, 255, 0.3); }
+  .pet-fab:hover { background: var(--pet-item-active-bg, rgba(91, 157, 255, 0.3)); }
   .pet-fab[hidden] { display: none; }
 
   /* 雨效区块的折叠容器（T7 自带该规则，此处仅兜底）：flex 布局会覆盖 hidden 的默认 display:none */
@@ -318,15 +434,22 @@ function computeBounceTarget(pos, size, win, minVisibleRatio = MIN_VISIBLE_RATIO
  *   // —— 模型存放目录（T2 区块）——
  *   onImportRootChanged?: ()=>Promise<any>|any,       // 变更后回调（缺省走 onRefreshModels）
  *
- *   scalePercent?: number
+ *   scalePercent?: number,
+ *   alpha?: number,                                   // 透明度（0..100，默认 100）
+ *   embedded?: boolean                                // 普通网页嵌入模式：不挂 body / 不建 FAB / 不拖拽（默认 false）
  * }} deps
  */
 function createSettingsPanel(deps) {
+  // 嵌入模式（独立设置窗口）：面板作为文档流区块由宿主挂载，不创建悬浮层交互
+  const embedded = deps.embedded === true;
   const modelLoader = deps.modelLoader;
   const bridge = deps.bridge;
   const caps = (bridge && bridge.capabilities) || {};
 
   ensureStyle();
+
+  /** 面板是否已销毁（提前声明，供 i18n 异步回调安全判断）。 */
+  let destroyed = false;
 
   let models = Array.isArray(deps.models) ? deps.models.slice() : [];
   let currentUrl = deps.currentModelUrl || '';
@@ -335,27 +458,46 @@ function createSettingsPanel(deps) {
   /** 同显实例上限（模型条目「＋」提示与实例区块计数共用；setInstanceLimit 可更新） */
   let instanceLimit = normalizeLimit(deps.instanceLimit);
   /** 「＋」按钮 title（含当前上限，随 setInstanceLimit 同步更新） */
-  let addInstanceTitle = `以新实例显示（最多 ${instanceLimit} 个）`;
+  let addInstanceTitle = t(
+    'general.models.addInstanceTitle',
+    `以新实例显示（最多 ${instanceLimit} 个）`,
+    { max: instanceLimit }
+  );
+
+  /** 生成「＋」按钮 title（随当前语言与实例上限变化）。 */
+  function buildAddInstanceTitle(limit) {
+    return t('general.models.addInstanceTitle', `以新实例显示（最多 ${limit} 个）`, { max: limit });
+  }
 
   // ---------------- DOM ----------------
 
   const panel = el('div', 'pet-panel');
   panel.setAttribute('role', 'dialog');
-  panel.setAttribute('aria-label', '桌宠设置');
+  panel.setAttribute('aria-label', t('general.panel.ariaLabel', '桌宠设置'));
+  panel.setAttribute('data-i18n-aria-label', 'general.panel.ariaLabel');
 
   const header = el('div', 'pet-panel__header');
-  const title = el('div', 'pet-panel__title', '桌宠设置');
+  const title = el('div', 'pet-panel__title', t('general.panel.title', '桌宠设置'));
+  title.setAttribute('data-i18n', 'general.panel.title');
   const closeBtn = el('button', 'pet-panel__close', '×');
   closeBtn.type = 'button';
-  closeBtn.title = '关闭设置面板';
+  localizeTitle(closeBtn, 'general.panel.close', '关闭设置面板');
+  // 嵌入模式：关闭设置窗口由系统标题栏负责，隐藏面板内关闭按钮
+  if (embedded) closeBtn.hidden = true;
   header.appendChild(title);
   header.appendChild(closeBtn);
 
 
+  /** 透明度值收敛到 0..100 整数（非法/NaN 按 0 处理） */
+  function clampAlpha(v) {
+    return Math.min(100, Math.max(0, Math.round(Number(v) || 0)));
+  }
+
   // 缩放
   const scaleSection = el('div', 'pet-section');
   const scaleRow = el('div', 'pet-row');
-  const scaleLabel = el('span', 'pet-label', '缩放');
+  const scaleLabel = el('span', 'pet-label', t('general.scale', '缩放'));
+  scaleLabel.setAttribute('data-i18n', 'general.scale');
   const scaleValue = el('span', 'pet-value', '100%');
   scaleRow.appendChild(scaleLabel);
   scaleRow.appendChild(scaleValue);
@@ -368,9 +510,28 @@ function createSettingsPanel(deps) {
   scaleSection.appendChild(scaleRow);
   scaleSection.appendChild(scaleInput);
 
+  // 透明度
+  const alphaSection = el('div', 'pet-section');
+  const alphaRow = el('div', 'pet-row');
+  const alphaLabel = el('span', 'pet-label', t('general.alpha', '透明度'));
+  alphaLabel.setAttribute('data-i18n', 'general.alpha');
+  const alphaValue = el('span', 'pet-value', '100%');
+  alphaRow.appendChild(alphaLabel);
+  alphaRow.appendChild(alphaValue);
+  const alphaInput = el('input', 'pet-range');
+  alphaInput.type = 'range';
+  alphaInput.min = '0';
+  alphaInput.max = '100';
+  alphaInput.step = '1';
+  alphaInput.value = String(deps.alpha != null ? clampAlpha(deps.alpha) : 100);
+  alphaValue.textContent = `${alphaInput.value}%`;
+  alphaSection.appendChild(alphaRow);
+  alphaSection.appendChild(alphaInput);
+
   // 模型列表
   const listSection = el('div', 'pet-section');
-  const listLabel = el('span', 'pet-label', '模型');
+  const listLabel = el('span', 'pet-label', t('general.models.title', '模型'));
+  listLabel.setAttribute('data-i18n', 'general.models.title');
   const list = el('div', 'pet-list');
   listSection.appendChild(listLabel);
   listSection.appendChild(list);
@@ -411,19 +572,23 @@ function createSettingsPanel(deps) {
   function refreshCycleControl(ctl) {
     const names = readCycleNames(ctl);
     const available = names.length > 0;
+    const emptyHint = t(ctl.emptyKey, ctl.emptyHint);
+    const titleText = t(ctl.titleKey, ctl.title);
+    ctl.select.setAttribute('aria-label', t('general.cycle.selectAria', `${titleText}选择列表`, { title: titleText }));
+    ctl.select.title = t('general.cycle.selectTitle', `选择${titleText}`, { title: titleText });
     ctl.btn.disabled = !available;
-    ctl.btn.title = available ? '' : ctl.emptyHint;
+    ctl.btn.title = available ? '' : emptyHint;
 
     // 选择列表：可用则填充候选（选中当前项），不可用则置灰并给出占位选项
     ctl.select.textContent = '';
     if (!available) {
       ctl.select.disabled = true;
-      const opt = el('option', undefined, '（无）');
+      const opt = el('option', undefined, t('general.cycle.emptyOption', '（无）'));
       opt.value = '';
       ctl.select.appendChild(opt);
       ctl.select.value = '';
       ctl.value.textContent = '—';
-      ctl.hint.textContent = ctl.emptyHint;
+      ctl.hint.textContent = emptyHint;
       return;
     }
     ctl.select.disabled = false;
@@ -439,23 +604,42 @@ function createSettingsPanel(deps) {
     ctl.hint.textContent = '';
   }
 
-  /** 创建一组「循环切换 + 选择列表」控件（标题 + 当前值 + 选择列表 + 按钮 + 提示） */
+  /**
+   * 创建一组「循环切换 + 选择列表」控件（标题 + 当前值 + 选择列表 + 按钮 + 提示）。
+   *
+   * @param {{
+   *   title: string, buttonText: string, emptyHint: string,
+   *   titleKey: string, buttonKey: string, emptyKey: string,
+   *   namesMethod: string, indexMethod: string, nextMethod: string, selectMethod: string,
+   *   rolePrefix?: 'expression'|'pose'   // C-UI-DOM@1.2 稳定选择器前缀：生成
+   * }} opts                               //   data-role="${rolePrefix}-value|-select|-next"
+   */
   function createCycleControl(opts) {
+    // 自动化测试只依赖 data-role；未提供前缀时不添加属性（保持旧 DOM 结构）
+    const rolePrefix = typeof opts.rolePrefix === 'string' ? opts.rolePrefix : '';
+    const role = (suffix) => (rolePrefix ? `${rolePrefix}-${suffix}` : '');
+
     const section = el('div', 'pet-section');
 
     const row = el('div', 'pet-row');
-    row.appendChild(el('span', 'pet-label', opts.title));
+    const titleEl = el('span', 'pet-label', t(opts.titleKey, opts.title));
+    titleEl.setAttribute('data-i18n', opts.titleKey);
+    row.appendChild(titleEl);
     const value = el('span', 'pet-value', '—');
+    if (rolePrefix) value.dataset.role = role('value');
     row.appendChild(value);
 
     // 选择列表：选中即切换到该项（保留原「切换（下一个）」按钮）
     const select = el('select', 'pet-select');
-    select.setAttribute('aria-label', `${opts.title}选择列表`);
-    select.title = `选择${opts.title}`;
+    if (rolePrefix) select.dataset.role = role('select');
+    select.setAttribute('aria-label', t('general.cycle.selectAria', `${opts.title}选择列表`, { title: opts.title }));
+    select.title = t('general.cycle.selectTitle', `选择${opts.title}`, { title: opts.title });
 
     const btnRow = el('div', 'pet-row');
-    const btn = el('button', 'pet-btn', opts.buttonText);
+    const btn = el('button', 'pet-btn', t(opts.buttonKey, opts.buttonText));
     btn.type = 'button';
+    btn.setAttribute('data-i18n', opts.buttonKey);
+    if (rolePrefix) btn.dataset.role = role('next');
     btnRow.appendChild(btn);
 
     const hint = el('div', 'pet-status');
@@ -468,7 +652,9 @@ function createSettingsPanel(deps) {
     const ctl = {
       section, btn, value, hint, select,
       title: opts.title,
+      titleKey: opts.titleKey,
       emptyHint: opts.emptyHint,
+      emptyKey: opts.emptyKey,
       namesMethod: opts.namesMethod,
       indexMethod: opts.indexMethod,
       nextMethod: opts.nextMethod,
@@ -493,9 +679,11 @@ function createSettingsPanel(deps) {
         const names = readCycleNames(ctl);
         const nowIdx = readCycleIndex(ctl);
         const name = names[nowIdx];
-        setStatus(name != null ? `${ctl.title}：${name}` : '已选择');
+        setStatus(name != null
+          ? t('general.cycle.selected', `${ctl.title}：${name}`, { title: t(ctl.titleKey, ctl.title), name })
+          : t('general.cycle.chosen', '已选择'));
       } else {
-        setStatus(ctl.emptyHint);
+        setStatus(t(ctl.emptyKey, ctl.emptyHint));
       }
     });
 
@@ -515,9 +703,11 @@ function createSettingsPanel(deps) {
         const names = readCycleNames(ctl);
         const idx = readCycleIndex(ctl);
         const name = names[idx];
-        setStatus(name != null ? `${ctl.title}：${name}` : '已切换');
+        setStatus(name != null
+          ? t('general.cycle.selected', `${ctl.title}：${name}`, { title: t(ctl.titleKey, ctl.title), name })
+          : t('general.cycle.switched', '已切换'));
       } else {
-        setStatus(ctl.emptyHint);
+        setStatus(t(ctl.emptyKey, ctl.emptyHint));
       }
     });
 
@@ -526,22 +716,30 @@ function createSettingsPanel(deps) {
 
   const exprCtl = createCycleControl({
     title: '表情',
+    titleKey: 'general.expression.title',
     buttonText: '切换表情',
+    buttonKey: 'general.expression.next',
     emptyHint: '当前模型无表情数据',
+    emptyKey: 'general.expression.empty',
     namesMethod: 'getExpressionNames',
     indexMethod: 'getExpressionIndex',
     nextMethod: 'nextExpression',
-    selectMethod: 'selectExpression'
+    selectMethod: 'selectExpression',
+    rolePrefix: 'expression'
   });
 
   const poseCtl = createCycleControl({
     title: '姿势/动作',
+    titleKey: 'general.pose.title',
     buttonText: '切换姿势/动作',
+    buttonKey: 'general.pose.next',
     emptyHint: '当前模型无动作数据',
+    emptyKey: 'general.pose.empty',
     namesMethod: 'getPoseNames',
     indexMethod: 'getPoseIndex',
     nextMethod: 'nextPose',
-    selectMethod: 'selectPose'
+    selectMethod: 'selectPose',
+    rolePrefix: 'pose'
   });
 
   /** 刷新两组控件的可用性与名称（模型切换后调用） */
@@ -558,14 +756,21 @@ function createSettingsPanel(deps) {
   topCheckbox.type = 'checkbox';
   topCheckbox.checked = true;
   topSwitch.appendChild(topCheckbox);
-  topSwitch.appendChild(el('span', undefined, '窗口置顶'));
+  const topText = el('span', undefined, t('general.window.alwaysOnTop', '窗口置顶'));
+  topText.setAttribute('data-i18n', 'general.window.alwaysOnTop');
+  topSwitch.appendChild(topText);
 
   const penetrateSwitch = el('label', 'pet-switch');
   const penetrateCheckbox = el('input');
   penetrateCheckbox.type = 'checkbox';
   penetrateCheckbox.checked = true;
   penetrateSwitch.appendChild(penetrateCheckbox);
-  penetrateSwitch.appendChild(el('span', undefined, '鼠标穿透（悬停命中模型/面板才可点）'));
+  const penetrateText = el('span', undefined, t(
+    'general.window.penetrate',
+    '鼠标穿透（悬停命中模型/面板才可点）'
+  ));
+  penetrateText.setAttribute('data-i18n', 'general.window.penetrate');
+  penetrateSwitch.appendChild(penetrateText);
 
   switchSection.appendChild(topSwitch);
   switchSection.appendChild(penetrateSwitch);
@@ -585,15 +790,17 @@ function createSettingsPanel(deps) {
 
   // 操作按钮
   const actions = el('div', 'pet-section pet-row');
-  const importBtn = el('button', 'pet-btn', '导入模型');
+  const importBtn = el('button', 'pet-btn', t('general.actions.import', '导入模型'));
   importBtn.type = 'button';
+  localizeText(importBtn, 'general.actions.import', '导入模型');
   if (!caps.importModel) {
     // 外壳未提供 importModel：置灰并说明原因
     importBtn.disabled = true;
-    importBtn.title = '当前外壳不支持导入';
+    localizeTitle(importBtn, 'general.actions.importUnsupported', '当前外壳不支持导入');
   }
-  const quitBtn = el('button', 'pet-btn pet-btn--danger', '退出');
+  const quitBtn = el('button', 'pet-btn pet-btn--danger', t('general.actions.quit', '退出'));
   quitBtn.type = 'button';
+  localizeText(quitBtn, 'general.actions.quit', '退出');
   if (!caps.quit) quitBtn.disabled = true;
   // 「导入模型」仅在壳具备该能力时渲染（Tauri/Electron 均支持：复制到程序 models/）
   if (caps.importModel) actions.appendChild(importBtn);
@@ -605,18 +812,22 @@ function createSettingsPanel(deps) {
   //            列表每行显示路径 + 「删除」；列表下方「添加外部模型文件夹」（追加）。
   const extSection = el('div', 'pet-section');
   const extTitleRow = el('div', 'pet-row');
-  extTitleRow.appendChild(el('span', 'pet-label', '外部模型文件夹'));
-  const extCountEl = el('span', 'pet-value', '0 个');
+  const extTitleLabel = el('span', 'pet-label', t('general.ext.title', '外部模型文件夹'));
+  extTitleLabel.setAttribute('data-i18n', 'general.ext.title');
+  extTitleRow.appendChild(extTitleLabel);
+  const extCountEl = el('span', 'pet-value', t('general.ext.countZero', '0 个'));
   extTitleRow.appendChild(extCountEl);
 
-  const extMainBtn = el('button', 'pet-btn', '选择外部模型文件夹');
+  const extMainBtn = el('button', 'pet-btn', t('general.ext.pick', '选择外部模型文件夹'));
   extMainBtn.type = 'button';
+  extMainBtn.setAttribute('data-i18n', 'general.ext.pick');
 
   const extList = el('div', 'pet-extlist');
   extList.hidden = true;
 
-  const extAddBtn = el('button', 'pet-btn', '添加外部模型文件夹');
+  const extAddBtn = el('button', 'pet-btn', t('general.ext.add', '添加外部模型文件夹'));
   extAddBtn.type = 'button';
+  localizeText(extAddBtn, 'general.ext.add', '添加外部模型文件夹');
   extAddBtn.hidden = true; // 无地址时隐藏（选择由主按钮负责）
 
   const extHint = el('div', 'pet-status', '');
@@ -632,26 +843,29 @@ function createSettingsPanel(deps) {
     // 外壳未提供该能力：禁用按钮并说明原因（避免"启用却空操作"）
     extMainBtn.disabled = true;
     extAddBtn.disabled = true;
-    extMainBtn.title = '当前外壳不支持外部模型文件夹';
-    extAddBtn.title = '当前外壳不支持外部模型文件夹';
+    localizeTitle(extMainBtn, 'general.ext.unsupported', '当前外壳不支持外部模型文件夹');
+    localizeTitle(extAddBtn, 'general.ext.unsupported', '当前外壳不支持外部模型文件夹');
   }
 
   // 重置模型位置（放在不常用位置：面板靠底部）
   const resetSection = el('div', 'pet-section');
-  const resetBtn = el('button', 'pet-btn', '重置模型位置');
+  const resetBtn = el('button', 'pet-btn', t('general.reset', '重置模型位置'));
   resetBtn.type = 'button';
-  resetBtn.title = '将人物恢复到默认位置（底部居中）';
+  resetBtn.dataset.role = 'reset-model-position';   // C-UI-DOM@1.2 稳定选择器
+  localizeText(resetBtn, 'general.reset', '重置模型位置');
+  localizeTitle(resetBtn, 'general.resetTitle', '将人物恢复到默认位置（底部居中）');
   resetBtn.addEventListener('click', () => {
     if (modelLoader && typeof modelLoader.resetModelPosition === 'function') modelLoader.resetModelPosition();
   });
   resetSection.appendChild(resetBtn);
 
-  // 状态行
-  const status = el('div', 'pet-status', '就绪');
+  // 状态行（运行态文本不设 data-i18n，避免语言切换覆盖操作/错误提示）
+  const status = el('div', 'pet-status', t('general.status.ready', '就绪'));
 
   panel.appendChild(header);
 
   panel.appendChild(scaleSection);
+  panel.appendChild(alphaSection);
   panel.appendChild(listSection);
   panel.appendChild(exprCtl.section);
   panel.appendChild(poseCtl.section);
@@ -660,14 +874,16 @@ function createSettingsPanel(deps) {
   panel.appendChild(extSection);
   panel.appendChild(resetSection);
   panel.appendChild(status);
-  document.body.appendChild(panel);
+  // 嵌入模式：面板由宿主挂载到文档流容器（不挂 body，不产生固定浮层）
+  if (!embedded) document.body.appendChild(panel);
 
   // 悬浮开关按钮（面板隐藏时显示）
   const fab = el('button', 'pet-fab', '⚙');
   fab.type = 'button';
-  fab.title = '打开设置面板';
+  localizeTitle(fab, 'general.panel.open', '打开设置面板');
   fab.hidden = true;
-  document.body.appendChild(fab);
+  // 嵌入模式：不创建悬浮齿轮入口
+  if (!embedded) document.body.appendChild(fab);
 
   // ---------------- 模型列表渲染 ----------------
 
@@ -676,7 +892,7 @@ function createSettingsPanel(deps) {
     if (typeof m === 'string') return { id: m, name: m, url: m, rawUrl: m, type: '', source: '' };
     return {
       id: m.id || m.url || m.name || '',
-      name: m.name || m.id || m.url || '未命名模型',
+      name: m.name || m.id || m.url || t('general.models.unnamed', '未命名模型'),
       url: m.url || '',
       // 原始 url（未转 asset 协议）：删除时传给 Rust 才能定位磁盘目录
       rawUrl: m.rawUrl || m.url || '',
@@ -685,13 +901,27 @@ function createSettingsPanel(deps) {
     };
   }
 
-  /** 来源文案：用于条目提示（说明可否删除及原因） */
+  /** 来源文案：用于条目提示（说明可否删除及原因）。key 供 i18n，文本作为中文回退。 */
   const SOURCE_LABELS = {
     local: '内置模型（随程序分发，不可删除）',
     demo: '演示模型（联网加载，不可删除）',
     imported: '已导入到程序 models/（可删除）',
     external: '外源：外部文件夹引用（不随程序分发，不可删除；请在外部文件夹中管理）'
   };
+
+  /** 来源 → i18n key（与 SOURCE_LABELS 一一对应）。 */
+  const SOURCE_LABEL_KEYS = {
+    local: 'general.models.sourceLocal',
+    demo: 'general.models.sourceDemo',
+    imported: 'general.models.sourceImported',
+    external: 'general.models.sourceExternal'
+  };
+
+  /** 取来源文案（i18n 优先，回退 SOURCE_LABELS）。 */
+  function sourceLabel(source) {
+    const key = SOURCE_LABEL_KEYS[source];
+    return key ? t(key, SOURCE_LABELS[source]) : '';
+  }
 
   /**
    * 该模型是否可删除：仅「导入到程序 models/ 的模型」（source='imported'）可删。
@@ -704,10 +934,37 @@ function createSettingsPanel(deps) {
     return s === 'imported';
   }
 
-  function renderList() {
+  // 列表语义签名：模型集合 / 当前模型 / 删除能力，用于避免 PetState 约 2s 一次的
+  // 兜底上报（settings/main.js → setModels → renderList）触发无差别整表重渲染，
+  // 从而保留每行「删除」按钮的 armed（两段式确认）局部状态与 3s 确认窗口（D5）。
+  let lastListSignature = '';
+  function listSignature() {
+    const modelSig = (Array.isArray(models) ? models : [])
+      .map((raw) => {
+        const m = normalizeModel(raw);
+        if (!m) return '';
+        return [m.id, m.name, m.url, m.rawUrl, m.type, m.source].join('\u0001');
+      })
+      .join('\u0003');
+    return [currentUrl || '', currentKind || '', caps.deleteModel ? '1' : '0', modelSig].join('\u0002');
+  }
+
+  /**
+   * 渲染模型列表。
+   * @param {boolean} [force] 为 true 时忽略语义签名强制重建（用于签名未覆盖的展示变化，
+   *   如「＋」按钮 title 随实例上限更新）；常规状态同步不应传 true。
+   */
+  function renderList(force) {
+    // 语义未变化且列表已有内容 → 跳过重建，保留条目上的临时交互状态（如删除待命态）
+    const sig = listSignature();
+    if (!force && sig === lastListSignature && list.children.length > 0) return;
+    lastListSignature = sig;
+
     list.textContent = '';
     if (!models.length) {
-      list.appendChild(el('div', 'pet-list__empty', '暂无可用模型'));
+      const emptyEl = el('div', 'pet-list__empty', t('general.models.empty', '暂无可用模型'));
+      emptyEl.setAttribute('data-i18n', 'general.models.empty');
+      list.appendChild(emptyEl);
       return;
     }
     models.forEach((raw) => {
@@ -720,8 +977,8 @@ function createSettingsPanel(deps) {
       item.type = 'button';
       // 条目提示：对「不可删除」的来源（内置 models/、演示模型）说明原因，
       // 避免用户因找不到「删除」按钮而困惑。
-      const srcLabel = SOURCE_LABELS[m.source]
-        || (isDeletable(m) ? '' : '该模型不可删除（仅“导入到程序 models/”的模型可删）');
+      const srcLabel = sourceLabel(m.source)
+        || (isDeletable(m) ? '' : t('general.models.sourceUnknown', '该模型不可删除（仅“导入到程序 models/”的模型可删）'));
       item.title = srcLabel ? `${srcLabel}\n${m.url}` : m.url;
 
       const nameSpan = el('span', 'pet-list__name', m.name);
@@ -731,14 +988,16 @@ function createSettingsPanel(deps) {
       if (badgeText) item.appendChild(el('span', 'pet-list__badge', badgeText));
       // 外部文件夹引用来源 → 显示「外源」徽标（此类模型不随程序分发、无删除按钮）
       if (m.source === 'external') {
-        item.appendChild(el('span', 'pet-list__badge pet-list__badge--source', '外源'));
+        const sourceBadge = el('span', 'pet-list__badge pet-list__badge--source', t('general.models.externalBadge', '外源'));
+        sourceBadge.setAttribute('data-i18n', 'general.models.externalBadge');
+        item.appendChild(sourceBadge);
       }
 
       if (m.url === currentUrl) item.classList.add('is-active');
       item.addEventListener('click', () => {
         if (m.url === currentUrl) return;
         currentUrl = m.url;
-        setStatus(`正在切换：${m.name}…`);
+        setStatus(t('general.models.switching', `正在切换：${m.name}…`, { name: m.name }));
         renderList();
         if (typeof deps.onSwitchModel === 'function') {
           deps.onSwitchModel(m.url, m);
@@ -757,19 +1016,21 @@ function createSettingsPanel(deps) {
         addBtn.title = addInstanceTitle;
         addBtn.addEventListener('click', (ev) => {
           ev.stopPropagation();
-          setStatus(`正在以新实例显示：${m.name}…`);
+          setStatus(t('general.models.adding', `正在以新实例显示：${m.name}…`, { name: m.name }));
           try {
             const ret = deps.onAddInstance(m.url, m);
             // 宿主回调可能是 async（Promise reject 不应成为未捕获异常）
             if (ret && typeof ret.catch === 'function') {
               ret.catch((err) => {
                 console.warn('[settingsPanel] 新增实例失败:', err);
-                setStatus(`新增实例失败：${err && err.message ? err.message : err}`);
+                const msg = err && err.message ? err.message : err;
+                setStatus(t('general.models.addFailed', `新增实例失败：${msg}`, { error: msg }));
               });
             }
           } catch (err) {
             console.warn('[settingsPanel] 新增实例失败:', err);
-            setStatus(`新增实例失败：${err && err.message ? err.message : err}`);
+            const msg = err && err.message ? err.message : err;
+            setStatus(t('general.models.addFailed', `新增实例失败：${msg}`, { error: msg }));
           }
         });
         row.appendChild(addBtn);
@@ -778,21 +1039,24 @@ function createSettingsPanel(deps) {
       // 「删除」按钮：仅对可删来源显示；两段式防误删 ——
       // 首次点击进入「确认删除」待命态（3 秒后自动复位），再次点击才真正删除。
       if (isDeletable(m)) {
-        const delBtn = el('button', 'pet-btn pet-btn--danger pet-btn--mini', '删除');
+        const delBtn = el('button', 'pet-btn pet-btn--danger pet-btn--mini', t('general.models.delete', '删除'));
         delBtn.type = 'button';
-        delBtn.title = `删除模型：${m.name}`;
+        delBtn.setAttribute('data-i18n', 'general.models.delete');
+        delBtn.title = t('general.models.deleteTitle', `删除模型：${m.name}`, { name: m.name });
         let armed = false;
         let timer = 0;
         const reset = () => {
           armed = false;
-          delBtn.textContent = '删除';
+          delBtn.setAttribute('data-i18n', 'general.models.delete');
+          delBtn.textContent = t('general.models.delete', '删除');
           delBtn.classList.remove('is-armed');
         };
         delBtn.addEventListener('click', (ev) => {
           ev.stopPropagation();
           if (!armed) {
             armed = true;
-            delBtn.textContent = '确认删除';
+            delBtn.setAttribute('data-i18n', 'general.models.confirmDelete');
+            delBtn.textContent = t('general.models.confirmDelete', '确认删除');
             delBtn.classList.add('is-armed');
             clearTimeout(timer);
             timer = setTimeout(reset, 3000); // 3 秒未确认 → 自动复位
@@ -828,6 +1092,12 @@ function createSettingsPanel(deps) {
     if (typeof deps.onScaleChange === 'function') deps.onScaleChange(percent);
   });
 
+  alphaInput.addEventListener('input', () => {
+    const alpha = clampAlpha(alphaInput.value);
+    alphaValue.textContent = `${alpha}%`;
+    if (typeof deps.onAlphaChange === 'function') deps.onAlphaChange(alpha);
+  });
+
   topCheckbox.addEventListener('change', () => {
     const value = topCheckbox.checked;
     if (typeof deps.onAlwaysOnTopChange === 'function') {
@@ -844,7 +1114,7 @@ penetrateCheckbox.addEventListener('change', () => {
 
   importBtn.addEventListener('click', () => {
     // 即时反馈：对话框弹出前后状态栏可见变化，避免「点了没反应」的观感
-    setStatus('请选择 Live2D 模型（文件夹或入口文件）…');
+    setStatus(t('general.status.importPrompt', '请选择 Live2D 模型（文件夹或入口文件）…'));
     if (typeof deps.onImportModel === 'function') deps.onImportModel();
   });
 
@@ -860,7 +1130,9 @@ penetrateCheckbox.addEventListener('change', () => {
   /** 重绘：主按钮文案 + 计数 + 地址列表内容 */
   function renderExtUi() {
     const has = extDirs.length > 0;
-    extCountEl.textContent = has ? `${extDirs.length} 个` : '0 个';
+    extCountEl.textContent = has
+      ? t('general.ext.count', `${extDirs.length} 个`, { count: extDirs.length })
+      : t('general.ext.countZero', '0 个');
 
     if (!extSupported) {
       extMainBtn.disabled = true;
@@ -869,8 +1141,14 @@ penetrateCheckbox.addEventListener('change', () => {
       return;
     }
 
-    // 主按钮：无地址 → 直接选择；有地址 → 展开 / 收起
-    extMainBtn.textContent = has ? '查看外部模型地址' : '选择外部模型文件夹';
+    // 主按钮：无地址 → 直接选择；有地址 → 展开 / 收起（文案随状态切换 data-i18n）
+    if (has) {
+      extMainBtn.setAttribute('data-i18n', 'general.ext.view');
+      extMainBtn.textContent = t('general.ext.view', '查看外部模型地址');
+    } else {
+      extMainBtn.setAttribute('data-i18n', 'general.ext.pick');
+      extMainBtn.textContent = t('general.ext.pick', '选择外部模型文件夹');
+    }
     extAddBtn.hidden = !has;
 
     extList.textContent = '';
@@ -881,11 +1159,13 @@ penetrateCheckbox.addEventListener('change', () => {
     extList.hidden = false;
     extDirs.forEach((dir) => {
       const row = el('div', 'pet-extrow');
-      const pathEl = el('span', 'pet-extpath', dir && dir.path ? dir.path : '(无效路径)');
+      const pathEl = el('span', 'pet-extpath', dir && dir.path ? dir.path : t('general.ext.invalidPath', '（无效路径）'));
       if (dir && dir.path) pathEl.title = dir.path;
-      const delBtn = el('button', 'pet-btn pet-btn--danger pet-btn--mini', '删除');
+      const delBtn = el('button', 'pet-btn pet-btn--danger pet-btn--mini', t('general.ext.delete', '删除'));
       delBtn.type = 'button';
-      delBtn.title = dir && dir.path ? `删除该外部地址：${dir.path}` : '删除该外部地址';
+      delBtn.title = dir && dir.path
+        ? t('general.ext.deleteTitle', `删除该外部地址：${dir.path}`, { path: dir.path })
+        : t('general.ext.deleteTitleNoPath', '删除该外部地址');
       delBtn.addEventListener('click', () => { removeExtDir(dir); });
       row.appendChild(pathEl);
       row.appendChild(delBtn);
@@ -898,7 +1178,9 @@ penetrateCheckbox.addEventListener('change', () => {
     if (!extSupported || !bridge || typeof bridge.getExternalModelsDirs !== 'function') {
       extDirs = [];
       extListOpen = false;
-      extHint.textContent = extSupported ? '未添加外部模型文件夹' : '当前外壳不支持外部模型文件夹';
+      extHint.textContent = extSupported
+        ? t('general.ext.empty', '未添加外部模型文件夹')
+        : t('general.ext.unsupported', '当前外壳不支持外部模型文件夹');
       renderExtUi();
       return;
     }
@@ -911,7 +1193,7 @@ penetrateCheckbox.addEventListener('change', () => {
     }
     if (extDirs.length === 0) extListOpen = false; // 删空后自动收起，按钮文案回到「选择外部模型文件夹」
     renderExtUi();
-    extHint.textContent = extDirs.length ? '' : '未添加外部模型文件夹';
+    extHint.textContent = extDirs.length ? '' : t('general.ext.empty', '未添加外部模型文件夹');
   }
 
   /** 触发上层重新加载模型清单（含外部目录），使新模型立即出现在列表 */
@@ -928,20 +1210,20 @@ penetrateCheckbox.addEventListener('change', () => {
   /** 选择外部模型文件夹（追加到列表，不覆盖已有），成功后刷新地址与模型列表 */
   async function pickExtDir() {
     if (!extSupported || !bridge || typeof bridge.pickExternalModelsDir !== 'function') return;
-    setStatus('请选择外部模型文件夹…');
+    setStatus(t('general.ext.selecting', '请选择外部模型文件夹…'));
     let dirs = null;
     try {
       dirs = await bridge.pickExternalModelsDir();
     } catch (err) {
       console.warn('[settingsPanel] 选择外部模型文件夹失败:', err);
-      setStatus('选择外部模型文件夹失败');
+      setStatus(t('general.ext.pickFailed', '选择外部模型文件夹失败'));
       return;
     }
     if (!Array.isArray(dirs)) {
-      setStatus('已取消选择');
+      setStatus(t('general.ext.canceled', '已取消选择'));
       return;
     }
-    setStatus(`已添加外部模型文件夹（共 ${dirs.length} 个）`);
+    setStatus(t('general.ext.added', `已添加外部模型文件夹（共 ${dirs.length} 个）`, { count: dirs.length }));
     await refreshExternalDir();
     await refreshModels();
   }
@@ -958,10 +1240,14 @@ penetrateCheckbox.addEventListener('change', () => {
       console.warn('[settingsPanel] 删除外部地址失败:', err);
     }
     if (!Array.isArray(dirs)) {
-      setStatus('删除外部地址失败');
+      setStatus(t('general.ext.deleteFailed', '删除外部地址失败'));
       return;
     }
-    setStatus(`已删除外部地址：${(dir && dir.path) || key}`);
+    setStatus(t(
+      'general.ext.deleted',
+      `已删除外部地址：${(dir && dir.path) || key}`,
+      { path: (dir && dir.path) || key }
+    ));
     await refreshExternalDir();
     await refreshModels();
   }
@@ -995,7 +1281,8 @@ penetrateCheckbox.addEventListener('change', () => {
 
   // 标题栏拖动：允许拖出窗口边缘（越出即被窗口裁剪），
   // 仅在松手时可见面积比例低于 MIN_VISIBLE_RATIO 时缓动回弹，避免面板被"拖没"。
-  (function enableDrag() {
+  // 嵌入模式（独立设置窗口）不启用拖动：普通文档流布局，位置由页面决定。
+  if (!embedded) (function enableDrag() {
     /** 回弹缓动时长（ms） */
     const BOUNCE_DURATION = 180;
 
@@ -1084,21 +1371,20 @@ penetrateCheckbox.addEventListener('change', () => {
     header.addEventListener('mousedown', onDown);
   })();
 
-  // ---------------- 独立区块挂载（模型存放目录 / 已显示模型 / 雨效 / 全屏特效） ----------------
+  // ---------------- 独立区块挂载（模型存放目录 / 已显示模型 / 全局特效） ----------------
   //
-  // 四个区块分别由独立模块交付（ui/importRootPanel.js、ui/instancePanel.js、
-  // ui/rainPanel.js、ui/effectsPanel.js），本面板只负责「创建 + 挂载 + 透传」，不复写区块内部逻辑。
+  // 各区块分别由独立模块交付（ui/importRootPanel.js、ui/instancePanel.js、
+  // ui/globalEffectsPanel.js），本面板只负责「创建 + 挂载 + 透传」，不复写区块内部逻辑。
+  // 旧 ui/rainPanel.js / ui/effectsPanel.js 保留文件但不再挂载（见 C-GLOBAL-EFFECTS-PANEL@1）。
   //
   // 采用**动态 import** 而非文件顶部静态 import：任一区块模块缺失或加载失败时只跳过该区块
   // （console.warn），不会让本模块整体加载失败导致整个设置面板不可用。
   // 挂载采用「锚点插入」：区块就绪后插到锚点之前，因此 panel.children 顺序恒为契约顺序
-  // header → scale → rain → effects → list → instance → expr → pose → switch → actions → importRoot → ext → reset → status
-  // （锚点均为常驻节点；rain 与 effects 共用 listSection 锚点，靠「effects 在 rain 之后挂载」
-  //   保证二者相对顺序稳定，与模块加载快慢无关）。
+  // header → scale → alpha → globalEffects → list → instance → expr → pose → switch → actions → importRoot → ext → reset → status
+  // （全局特效区块以 listSection 为锚点，位于「缩放/透明度」下方、「模型列表」之前）。
 
-  let destroyed = false;
-  let rainPanelCtrl = null;
-  let effectsPanelCtrl = null;
+
+  let globalEffectsPanelCtrl = null;
   let instancePanelCtrl = null;
   let importRootPanelCtrl = null;
   let pendingInstances = null;      // 区块就绪前的 setInstances 调用：{ list, activeId }
@@ -1192,6 +1478,8 @@ penetrateCheckbox.addEventListener('change', () => {
         }
         mountBefore(opts.anchor, ctrl.element);
         opts.onReady(ctrl);
+        // 区块动态插入后补一次 i18n（核心已就绪时覆盖其 data-i18n 文案）。
+        applyI18nTo(panel);
       })
       .catch((err) => {
         console.warn(`[settingsPanel] 加载「${opts.label}」区块失败，已跳过:`, err);
@@ -1199,75 +1487,66 @@ penetrateCheckbox.addEventListener('change', () => {
   }
 
   /**
-   * 挂载「其他全屏特效」区块（下雪/樱花/群星/音符）。
+   * 挂载「全局特效」合并区块（雨 / 无 / 雪 / 樱花 / 群星 / 音符，单一入口）。
    *
-   * 位置契约：紧跟雨效区块之后、模型列表之前。由于两个区块都以 `listSection` 为锚点
-   * （插入到锚点前），只需保证「特效晚于雨效挂载」，最终顺序即为 rain → effects。
-   * 加载/创建失败仅 warn 跳过，不影响面板其余部分。
+   * 位置契约：以 `listSection` 为锚点插入到其前，即位于「缩放 / 透明度」下方、模型列表之前。
+   * 该区块内部已编排「雨与氛围特效互斥」并复用既有 rain/effects 代理，
+   * 本面板只做「创建 + 挂载 + 透传」，不复写区块内部逻辑。
+   * 加载/创建失败仅 warn 跳过，不影响面板其余部分；旧 rainPanel/effectsPanel 保留文件但不再挂载。
    */
-  function mountEffectsSection() {
+  function mountGlobalEffectsSection() {
     mountOptionalSection({
-      loader: () => import('./effectsPanel.js'),
-      exportName: 'createEffectsPanel',
-      label: '其他全屏特效',
+      loader: () => import('./globalEffectsPanel.js'),
+      exportName: 'createGlobalEffectsPanel',
+      label: '全局特效',
       anchor: listSection,
       build: (factory) => factory({
+        rain: resolveRain(),
         effects: resolveEffects(),
         setStatus,
+        // 兼容既有宿主回调：变更通知分别透传给 onRainChange / onEffectsChange。
+        // 真正的命令下发已由 adapters.rain / adapters.effects 代理完成（settings/main.js 中为空操作）。
         onChange: (patch) => {
-          if (typeof deps.onEffectsChange !== 'function') return;
-          try {
-            const ret = deps.onEffectsChange(patch);
-            if (ret && typeof ret.catch === 'function') {
-              ret.catch((err) => console.warn('[settingsPanel] onEffectsChange 回调失败:', err));
+          const p = patch && typeof patch === 'object' ? patch : {};
+          if (typeof deps.onRainChange === 'function') {
+            try {
+              const ret = deps.onRainChange(p);
+              if (ret && typeof ret.catch === 'function') {
+                ret.catch((err) => console.warn('[settingsPanel] onRainChange 回调失败:', err));
+              }
+            } catch (err) {
+              console.warn('[settingsPanel] onRainChange 回调失败:', err);
             }
-          } catch (err) {
-            console.warn('[settingsPanel] onEffectsChange 回调失败:', err);
+          }
+          if (typeof deps.onEffectsChange === 'function') {
+            try {
+              const ret = deps.onEffectsChange(p);
+              if (ret && typeof ret.catch === 'function') {
+                ret.catch((err) => console.warn('[settingsPanel] onEffectsChange 回调失败:', err));
+              }
+            } catch (err) {
+              console.warn('[settingsPanel] onEffectsChange 回调失败:', err);
+            }
           }
         }
       }),
       onReady: (ctrl) => {
-        effectsPanelCtrl = ctrl;
+        globalEffectsPanelCtrl = ctrl;
+        // 区块就绪前缓存的雨/特效配置：分别补同步（setConfig 内部合并，不互相覆盖）。
+        if (pendingRainConfig) {
+          ctrl.setConfig({ rain: pendingRainConfig });
+          pendingRainConfig = null;
+        }
         if (pendingEffectsConfig) {
-          ctrl.setConfig(pendingEffectsConfig);
+          ctrl.setConfig({ effects: pendingEffectsConfig });
           pendingEffectsConfig = null;
         }
       }
     });
   }
 
-  // 雨效区块（T7）：deps.rain 缺失时区块内部自渲染「不可用」，故始终尝试挂载
-  const rainMounting = mountOptionalSection({
-    loader: () => import('./rainPanel.js'),
-    exportName: 'createRainPanel',
-    label: '雨效',
-    anchor: listSection,   // 位于「缩放」之后、「模型列表」之前
-    build: (factory) => factory({
-      rain: resolveRain(),
-      setStatus,
-      onChange: (patch) => {
-        if (typeof deps.onRainChange !== 'function') return;
-        try {
-          const ret = deps.onRainChange(patch);
-          if (ret && typeof ret.catch === 'function') {
-            ret.catch((err) => console.warn('[settingsPanel] onRainChange 回调失败:', err));
-          }
-        } catch (err) {
-          console.warn('[settingsPanel] onRainChange 回调失败:', err);
-        }
-      }
-    }),
-    onReady: (ctrl) => {
-      rainPanelCtrl = ctrl;
-      if (pendingRainConfig) {
-        ctrl.setConfig(pendingRainConfig);
-        pendingRainConfig = null;
-      }
-    }
-  });
-
-  // 特效区块排在雨效之后：等雨效挂载流程结束再挂载（双分支都挂，永不 reject）
-  rainMounting.then(mountEffectsSection, mountEffectsSection);
+  // 全局特效单一区块：内部自动编排 rain/effects 互斥（替代原独立雨效 / 特效两个区块）。
+  mountGlobalEffectsSection();
 
   // 已显示模型区块（T8）：位于「模型列表」之后、「表情」之前
   mountOptionalSection({
@@ -1370,6 +1649,36 @@ penetrateCheckbox.addEventListener('change', () => {
   // 默认打开面板（方便首次使用；外壳也可调用 hide()）
   show();
 
+  /**
+   * 语言变化 / i18n 就绪后的刷新：
+   *  - 重新生成带参数或运行态文案（模型列表按钮、外部目录、循环切换占位）；
+   *  - 最后 applyI18n(panel) 覆盖所有 data-i18n 静态文案。
+   * 不触碰代理与业务状态（仅重建展示节点）。
+   */
+  function refreshLocalizedUi() {
+    if (destroyed) return;
+    addInstanceTitle = buildAddInstanceTitle(instanceLimit);
+    renderList(true);
+    renderExtUi();
+    refreshCycleControls();
+    applyI18nTo(panel);
+  }
+
+  // i18n：核心就绪后翻译整棵面板树，并订阅后续语言切换（取消函数在 destroy 中调用）。
+  let unsubscribeLanguage = null;
+  loadI18n().then((mod) => {
+    if (destroyed) return;
+    // 首屏可能在核心就绪前已用中文回退渲染 → 重译动态文案并应用 data-i18n。
+    refreshLocalizedUi();
+    if (mod && typeof mod.onLanguageChange === 'function') {
+      try {
+        unsubscribeLanguage = mod.onLanguageChange(() => refreshLocalizedUi());
+      } catch (err) {
+        console.warn('[settingsPanel] 订阅语言变化失败:', err);
+      }
+    }
+  });
+
   return {
     element: panel,
     fabElement: fab,
@@ -1393,7 +1702,8 @@ penetrateCheckbox.addEventListener('change', () => {
       // 模型切换后，表情/动作数据随之变化 → 刷新两组控件的可用性与名称
       refreshCycleControls();
       if (displayName) {
-        setStatus(`当前模型：${displayName}${currentKind ? `（${currentKind}）` : ''}`);
+        const label = `${displayName}${currentKind ? `（${currentKind}）` : ''}`;
+        setStatus(t('general.models.current', `当前模型：${label}`, { name: label }));
       }
     },
     /** 同步缩放滑条为指定值 */
@@ -1401,6 +1711,12 @@ penetrateCheckbox.addEventListener('change', () => {
       const p = percent != null ? percent : 100;
       scaleInput.value = String(p);
       scaleValue.textContent = `${p}%`;
+    },
+    /** 回显透明度（0..100，来自 PetState.alpha） */
+    setAlphaValue(alpha) {
+      const v = clampAlpha(alpha);
+      alphaInput.value = String(v);
+      alphaValue.textContent = `${v}%`;
     },
     /** 穿透开关勾选状态（true = 自动穿透） */
     setPenetrateChecked(auto) {
@@ -1440,42 +1756,51 @@ penetrateCheckbox.addEventListener('change', () => {
       if (instancePanelCtrl) instancePanelCtrl.setLimit(next);
       else pendingInstanceLimit = next;
 
-      const title = `以新实例显示（最多 ${next} 个）`;
+      const title = buildAddInstanceTitle(next);
       if (title !== addInstanceTitle) {
         addInstanceTitle = title;
-        renderList();
+        // 「＋」按钮 title 不参与 listSignature，需强制重渲染以更新提示文案
+        renderList(true);
       }
     },
     /**
-     * 用给定配置同步雨效区块显示（转发 rainPanel.setConfig）。
+     * 用给定配置同步「全局特效」区块的雨效部分显示（转发 globalEffectsPanel.setConfig）。
      * 区块模块尚未加载完成时缓存最后一次调用，就绪后立即补同步。
      *
      * @param {{enabled?:boolean, level?:string, soundEnabled?:boolean}} cfg
      */
     setRainConfig(cfg) {
-      if (rainPanelCtrl) {
-        rainPanelCtrl.setConfig(cfg);
+      if (globalEffectsPanelCtrl) {
+        globalEffectsPanelCtrl.setConfig({ rain: cfg });
         return;
       }
       pendingRainConfig = cfg;
     },
     /**
-     * 用给定配置同步「其他全屏特效」区块显示（转发 effectsPanel.setConfig）。
+     * 用给定配置同步「全局特效」区块的特效部分显示（转发 globalEffectsPanel.setConfig）。
      * 区块模块尚未加载完成时缓存最后一次调用，就绪后立即补同步。
      *
      * @param {{enabled?:boolean, kind?:string}} cfg
      */
     setEffectsConfig(cfg) {
-      if (effectsPanelCtrl) {
-        effectsPanelCtrl.setConfig(cfg);
+      if (globalEffectsPanelCtrl) {
+        globalEffectsPanelCtrl.setConfig({ effects: cfg });
         return;
       }
       pendingEffectsConfig = cfg;
     },
     destroy() {
       destroyed = true;
+      if (typeof unsubscribeLanguage === 'function') {
+        try {
+          unsubscribeLanguage();
+        } catch (err) {
+          console.warn('[settingsPanel] 取消语言订阅失败:', err);
+        }
+        unsubscribeLanguage = null;
+      }
       // 区块自身持有定时器 / 事件监听：一并销毁（其 DOM 随后随面板移除）
-      for (const ctrl of [rainPanelCtrl, effectsPanelCtrl, instancePanelCtrl, importRootPanelCtrl]) {
+      for (const ctrl of [globalEffectsPanelCtrl, instancePanelCtrl, importRootPanelCtrl]) {
         if (ctrl && typeof ctrl.destroy === 'function') {
           try {
             ctrl.destroy();
@@ -1484,8 +1809,7 @@ penetrateCheckbox.addEventListener('change', () => {
           }
         }
       }
-      rainPanelCtrl = null;
-      effectsPanelCtrl = null;
+      globalEffectsPanelCtrl = null;
       instancePanelCtrl = null;
       importRootPanelCtrl = null;
       pendingInstances = null;

@@ -1,6 +1,6 @@
 {
-  "appId": "com.desktoppet.lite",
-  "productName": "DesktopPetLite",
+  "appId": "com.moedesktoppet.desktop",
+  "productName": "MoeDesktopPet",
   "directories": {
     "output": "dist-slim"
   },

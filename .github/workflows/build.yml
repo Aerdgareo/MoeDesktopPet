@@ -54,7 +54,7 @@ jobs:
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: DesktopPetWeb-${{ matrix.tag }}
+          name: MoeDesktopPet-${{ matrix.tag }}
           path: |
             dist/*.exe
             dist/*.dmg
@@ -84,22 +84,22 @@ jobs:
           # 传达“两个附件”形态与源码/GPLv3 合规信息。
           # 注：本 action 的 append_body 是布尔开关（非文本），此处按官方语义使用 body。
           body: |
-            # DesktopPetWeb <version> · 跨平台桌面宠物
+            # MoeDesktopPet <version> · 跨平台桌面宠物
 
             一个基于 **Electron + Live2D** 的桌面宠物：**透明 / 无边框 / 置顶**，鼠标**分区穿透**（只在人物与设置面板上可点），支持**视线跟随鼠标、拖拽、点击反应、待机动作**；模型放在外部 `models/` 文件夹，**丢文件夹即用**。
 
             ## 🐾 快速上手（Windows）
             1. 下载本页 Assets 中的 Windows 安装包 `.exe`
-            2. 双击安装（默认装到 `D:\DesktopPet`），从开始菜单 / 安装目录启动
+            2. 双击安装（默认装到 `D:\MoeDesktopPet`），从开始菜单 / 安装目录启动
             3. 启动即出现宠物「肥牛」，可拖拽、点击互动、滚轮缩放、右键设置
             > 安装包为 **64 位（x64）**：适用于 64 位 Windows 10/11；**32 位系统不支持**。
 
             ## 📦 我该下哪个？
-            - **Windows（x64）**：`DesktopPetWeb Setup <version>.exe`（NSIS，64 位）
-            - **Windows（x86）**：`DesktopPetWeb Setup <version>.exe`（NSIS，32 位）
-            - **Linux**：`DesktopPetWeb-<version>.AppImage`（免安装，`chmod +x` 后运行）/ `desktop-pet-web_<version>_amd64.deb`
-            - **macOS（Apple 芯片）**：`DesktopPetWeb-<version>-arm64.dmg`
-            - **macOS（Intel）**：`DesktopPetWeb-<version>-x64.dmg`（或未带架构后缀的 `.dmg`）
+            - **Windows（x64）**：`MoeDesktopPet Setup <version>.exe`（NSIS，64 位）
+            - **Windows（x86）**：`MoeDesktopPet Setup <version>.exe`（NSIS，32 位）
+            - **Linux**：`MoeDesktopPet-<version>.AppImage`（免安装，`chmod +x` 后运行）/ `moe-desktop-pet-web_<version>_amd64.deb`
+            - **macOS（Apple 芯片）**：`MoeDesktopPet-<version>-arm64.dmg`
+            - **macOS（Intel）**：`MoeDesktopPet-<version>-x64.dmg`（或未带架构后缀的 `.dmg`）
 
             ## 🎭 更多模型（模型安装包）
             主程序**只内置一个「肥牛」模型**。想换/加模型，请下载同一 Release 里的 **`DesktopPetModels-Setup.exe`**（约 190 MB，**内含 24 个 Live2D 模型**）：

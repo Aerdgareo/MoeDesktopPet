@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta http-equiv="X-UA-Compatible" content="IE=edge" />
   <meta name="color-scheme" content="dark" />
-  <title>DesktopPetWeb · Live2D 渲染前端</title>
+  <title>MoeDesktopPet · Live2D 渲染前端</title>
   <style>
     /* ==== 全透明页面：桌宠窗口不能有任何不透明底色 ==== */
     :root { color-scheme: dark; }
@@ -115,7 +115,7 @@
 
       function fail(text) {
         setStatus(text, true);
-        console.error('[DesktopPetWeb]', text);
+        console.error('[MoeDesktopPet]', text);
       }
 
       // 依赖检查（顺序敏感，必须逐个确认后再继续）
@@ -133,10 +133,10 @@
             throw new Error('缺少本地运行时 vendor/pixi.min.js（请确认 web/vendor/ 已随项目分发）');
           }
           if (!hasLive2D()) {
-            console.warn('[DesktopPetWeb] vendor/live2d.min.js 不可用，Cubism 2.1 模型将无法加载');
+            console.warn('[MoeDesktopPet] vendor/live2d.min.js 不可用，Cubism 2.1 模型将无法加载');
           }
           if (!hasCubismCore()) {
-            console.warn('[DesktopPetWeb] vendor/live2dcubismcore.min.js 不可用，Cubism 3/4 模型将无法加载');
+            console.warn('[MoeDesktopPet] vendor/live2dcubismcore.min.js 不可用，Cubism 3/4 模型将无法加载');
           }
           if (!hasPixiLive2d()) {
             throw new Error('缺少本地运行时 vendor/pixi-live2d-display.min.js（请确认 web/vendor/ 已随项目分发）');

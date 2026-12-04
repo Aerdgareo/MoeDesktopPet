@@ -1593,16 +1593,45 @@ function selectExpressionFor(inst, index) {
   if (!Number.isInteger(i) || i < 0) return false;
   const names = getExpressionNamesFor(model);
   if (i >= names.length) return false;
+
+  // 真正下发一次表情（优先按索引，运行时无索引 API 时退回按名称）。
+  const apply = () => {
+    if (typeof model.expression === 'function') return model.expression(i);
+    if (typeof model.setExpression === 'function') return model.setExpression(names[i]);
+    return false;
+  };
+
   try {
-    let ok;
-    if (typeof model.expression === 'function') {
-      ok = model.expression(i);            // pixi-live2d-display 支持按索引选择
-    } else if (typeof model.setExpression === 'function') {
-      ok = model.setExpression(names[i]);
+    const result = apply();
+    if (isThenable(result)) {
+      // pixi-live2d-display 的 expression()/setExpression() 返回 Promise：
+      // 首次加载对应 exp3 资源时可能异步失败（resolve 为 false）。旧实现用
+      // `if (isThenable(ok)) ok = true;` 无条件视为成功，掩盖了这次失败——
+      // 导致索引“前进”到目标值但模型实际未变，表现为「首次点击无可见变化，
+      // 第二次（index+1）才生效」（见 T14 缺陷 D2）。
+      // 这里改为：乐观先更新索引，再依据真实结果处理——失败时重试一次
+      //（首次失败多因资源尚未就绪，重试即可真正应用），仍失败才回滚索引，
+      // 避免出现「索引前进但模型未变」的假成功。
+      const prev = (inst && Number.isInteger(inst.exprIndex)) ? inst.exprIndex : -1;
+      if (inst) inst.exprIndex = i;
+      Promise.resolve(result)
+        .then((ok) => {
+          if (ok !== false) return true;
+          const retry = apply(); // 重试一次
+          return isThenable(retry)
+            ? Promise.resolve(retry).then((r) => r !== false).catch(() => false)
+            : !!retry;
+        })
+        .then((finalOk) => {
+          if (!finalOk && inst && inst.exprIndex === i) inst.exprIndex = prev; // 仍失败 → 回滚
+        })
+        .catch(() => {
+          if (inst && inst.exprIndex === i) inst.exprIndex = prev;
+        });
+      return true; // 已下发（异步真实结果后续修正索引）
     }
-    if (isThenable(ok)) ok = true;         // 异步实现视为已下发
-    if (ok) inst.exprIndex = i;
-    return !!ok;
+    if (result) inst.exprIndex = i;
+    return !!result;
   } catch (err) {
     console.warn('[modelLoader] 选择表情失败:', err);
     return false;
@@ -1621,8 +1650,12 @@ function selectExpression(index) {
 function nextExpression() {
   const inst = getActiveInstance();
   const names = getExpressionNamesFor(inst && inst.model);
-  if (!names.length) return false;
-  const next = ((inst ? inst.exprIndex : -1) + 1) % names.length; // 初始 -1 → 0
+  if (!names.length) return false; // 空数组 → 安全 no-op
+  // 规范当前索引：非整数 / 越界（含初始 -1「未选」）一律视作 -1，
+  // 使首次 next 从 -1 前进到 0，并真正应用到模型（异步下发处理见 selectExpressionFor）。
+  const cur = (inst && Number.isInteger(inst.exprIndex) &&
+    inst.exprIndex >= 0 && inst.exprIndex < names.length) ? inst.exprIndex : -1;
+  const next = (cur + 1) % names.length; // -1 → 0；其余 (index+1)%len
   return selectExpressionFor(inst, next);
 }
 
@@ -1702,8 +1735,12 @@ function selectPose(index) {
 function nextPose() {
   const inst = getActiveInstance();
   const names = getMotionGroupNames(inst && inst.model);
-  if (!names.length) return false;
-  const next = ((inst ? inst.poseIndex : -1) + 1) % names.length; // 初始 -1 → 0
+  if (!names.length) return false; // 空数组 → 安全 no-op
+  // 规范当前索引：非整数 / 越界（含初始 -1「未选」）一律视作 -1，
+  // 使首次 next 从 -1 前进到 0 并播放对应动作组。
+  const cur = (inst && Number.isInteger(inst.poseIndex) &&
+    inst.poseIndex >= 0 && inst.poseIndex < names.length) ? inst.poseIndex : -1;
+  const next = (cur + 1) % names.length; // -1 → 0；其余 (index+1)%len
   return selectPoseFor(inst, next);
 }
 

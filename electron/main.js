@@ -9,15 +9,44 @@
  *   2. 默认整窗鼠标穿透（setIgnoreMouseEvents(true, { forward: true })），
  *      由前端通过 mousemove 做命中检测后调用 IPC 动态开关交互；
  *   3. 提供 IPC 桥（穿透切换、置顶、移动、显示/隐藏、退出、开机自启、模型导入）；
- *   4. 提供系统托盘（显示/隐藏、置顶开关、退出）。
+ *   4. 提供系统托盘（显示/隐藏、设置、置顶开关、退出）；
+ *   5. 独立设置窗口（单例）、窗口命令总线 + PetState 缓存、番茄钟后端计时 + 系统通知、
+ *      大模型（OpenAI 兼容）请求代理与密钥保管（密钥仅存 config.json，对外只回掩码）。
  *
  * 说明：本文件仅负责「外壳」，不承载任何业务 UI；UI 全部来自 web/index.html。
  */
 
-const { app, BrowserWindow, ipcMain, Tray, Menu, nativeImage, screen, dialog, protocol, net } = require('electron');
+const {
+  app,
+  BrowserWindow,
+  ipcMain,
+  Tray,
+  Menu,
+  nativeImage,
+  screen,
+  dialog,
+  protocol,
+  net,
+  Notification,
+  shell
+} = require('electron');
 const path = require('path');
 const fs = require('fs');
+const https = require('https');
+const { execFile } = require('child_process');
 const { fileURLToPath, pathToFileURL } = require('url');
+
+// ---------------------------------------------------------------------------
+// 应用身份（契约 C-IDENTITY@1 / R3.3 / R3.5）
+// ---------------------------------------------------------------------------
+// 应用名称必须在任何 `app.getPath('userData')` 解析之前设置：userData 目录默认
+// 派生自应用名（appData/<name>），此处改名后将使用全新的 `MoeDesktopPet` 配置
+// 目录（旧目录不迁移、不读取，用户已接受）。
+try {
+  app.setName('MoeDesktopPet');
+} catch (_err) {
+  console.warn('[main] 设置应用名称失败（可能影响配置目录）：', _err && _err.message);
+}
 
 // 内嵌 32x32 托盘图标（PNG base64），避免依赖外部资源文件缺失
 const TRAY_ICON_DATA_URL =
@@ -75,6 +104,43 @@ let IMPORT_ROOT = null;
 /** 配置文件绝对路径（userData/config.json）；依赖 app ready 后的应用路径解析 */
 function getConfigPath() {
   return path.join(app.getPath('userData'), 'config.json');
+}
+
+/**
+ * 读取整份配置文档（契约 C-CONFIG@1 / C-CONFIG@2）。
+ *
+ * 语义：文件缺失 / 读取失败 / JSON 损坏 / 顶层非对象 → 一律返回 `{}`，绝不抛错；
+ * 其余未知键原样保留，供向前兼容使用。
+ * @returns {Record<string, any>} 配置文档对象
+ */
+function loadConfigDoc() {
+  try {
+    const raw = fs.readFileSync(getConfigPath(), 'utf8');
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed;
+  } catch (_err) {
+    // 文件不存在 / 损坏：视为空配置
+  }
+  return {};
+}
+
+/**
+ * 写回整份配置文档（read-modify-write 的落点）：确保 userData 目录存在，pretty 写出。
+ *
+ * 失败只记录日志并返回 false（不抛未捕获异常；错误日志不含 llm.apiKey）。
+ * @param {Record<string, any>} doc
+ * @returns {boolean} 是否成功写盘
+ */
+function saveConfigDoc(doc) {
+  try {
+    const dir = app.getPath('userData');
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(getConfigPath(), JSON.stringify(doc, null, 2), 'utf8');
+    return true;
+  } catch (err) {
+    console.error('[main] 保存配置失败：', err && err.message);
+    return false;
+  }
 }
 
 /**
@@ -222,53 +288,1491 @@ function clearExternalRoots() {
 function loadConfig() {
   EXTERNAL_MODELS = [];
   IMPORT_ROOT = null;
-  try {
-    const raw = fs.readFileSync(getConfigPath(), 'utf8');
-    const parsed = JSON.parse(raw);
-    if (parsed && typeof parsed === 'object') {
-      // importRoot：仅接受非空字符串（原样保留，不 trim 存储，避免改动用户真实路径）
-      if (typeof parsed.importRoot === 'string' && parsed.importRoot.trim().length > 0) {
-        IMPORT_ROOT = parsed.importRoot;
-      }
-      if (Array.isArray(parsed.externalModels)) {
-        EXTERNAL_MODELS = normalizeRoots(parsed.externalModels);
-      } else if (typeof parsed.externalModelsDir === 'string' && parsed.externalModelsDir.trim()) {
-        // 旧单目录字段 → 数组，并立即写回新格式（迁移一次）
-        EXTERNAL_MODELS = normalizeRoots([{ id: 'r1', path: parsed.externalModelsDir }]);
-        saveConfig();
-      }
-    }
-  } catch (_err) {
-    // 文件不存在 / 损坏：保持默认值（空外部列表 + 未设置 importRoot）
+  const doc = loadConfigDoc();
+
+  // importRoot：仅接受非空字符串（原样保留，不 trim 存储，避免改动用户真实路径）
+  if (typeof doc.importRoot === 'string' && doc.importRoot.trim().length > 0) {
+    IMPORT_ROOT = doc.importRoot;
+  }
+  if (Array.isArray(doc.externalModels)) {
+    EXTERNAL_MODELS = normalizeRoots(doc.externalModels);
+  } else if (typeof doc.externalModelsDir === 'string' && doc.externalModelsDir.trim()) {
+    // 旧单目录字段 → 数组，并立即写回新格式（迁移一次）
+    EXTERNAL_MODELS = normalizeRoots([{ id: 'r1', path: doc.externalModelsDir }]);
+    saveConfig();
   }
   return EXTERNAL_MODELS;
 }
 
 /**
- * 写回配置（确保 userData 目录存在）。
- * 同时保留既有 `externalModels` 与新增 `importRoot`，不得丢弃任一字段。
+ * 写回配置（RMW：先读整份 doc → 仅替换 externalModels / importRoot → 写回整份 doc）。
+ * 不得丢弃既有 `pomodoro`、`llm` 及其它未知键（R4.1）。
  * @returns {boolean} 是否成功写盘（失败仅记录日志，调用方可据此决定是否上报错误）
  */
 function saveConfig() {
+  const doc = loadConfigDoc();
+  doc.externalModels = EXTERNAL_MODELS.map((r) => ({ id: r.id, path: r.path }));
+  doc.importRoot = IMPORT_ROOT; // string | null
+  return saveConfigDoc(doc);
+}
+
+// ---------------------------------------------------------------------------
+// 番茄钟 / 大模型配置（契约 C-CONFIG@2：向后兼容扩展 C-CONFIG@1）
+// ---------------------------------------------------------------------------
+// 两个新增节都遵循同一 RMW 语义：读整份 doc → 只替换目标节 → 写回整份 doc。
+// 因此老 config.json（无 pomodoro / llm）无需迁移即可读取（缺省合并）；
+// 既有 externalModels / importRoot 与未知键不会因这两节的写入而丢失（R4.1）。
+
+/** 工作时长默认值（分钟） */
+const DEFAULT_WORK_MINUTES = 25;
+/** 休息时长默认值（分钟） */
+const DEFAULT_BREAK_MINUTES = 5;
+
+/**
+ * 是否为合法整数时长（含端点）。
+ * @param {*} value 待校验值
+ * @param {number} min 下界（含）
+ * @param {number} max 上界（含）
+ * @returns {boolean}
+ */
+function isIntegerInRange(value, min, max) {
+  return typeof value === 'number' && Number.isInteger(value) && value >= min && value <= max;
+}
+
+/**
+ * 读取番茄钟时长配置（`config.json.pomodoro`）。
+ *
+ * 缺失 / 非法（非整数、越界）→ 回退默认 `{25, 5}`；不因缺失而清空其它键。
+ * @param {Record<string, any>} [doc] 整份配置文档（省略时现读磁盘）
+ * @returns {{workMinutes:number,breakMinutes:number}}
+ */
+function readPomodoroSection(doc) {
+  const source = doc && typeof doc === 'object' ? doc : loadConfigDoc();
+  const section = source.pomodoro && typeof source.pomodoro === 'object' ? source.pomodoro : {};
+  return {
+    workMinutes: isIntegerInRange(section.workMinutes, 1, 180)
+      ? section.workMinutes
+      : DEFAULT_WORK_MINUTES,
+    breakMinutes: isIntegerInRange(section.breakMinutes, 1, 60)
+      ? section.breakMinutes
+      : DEFAULT_BREAK_MINUTES
+  };
+}
+
+/**
+ * 写入番茄钟时长配置（RMW：仅替换 `pomodoro` 节，其余键原样保留）。
+ *
+ * 调用方（番茄钟命令）已完成范围校验，此处再做防御性钳制。
+ * @param {number} workMinutes
+ * @param {number} breakMinutes
+ * @returns {boolean} 是否成功写盘
+ */
+function writePomodoroSection(workMinutes, breakMinutes) {
+  const doc = loadConfigDoc();
+  doc.pomodoro = {
+    workMinutes: Math.min(180, Math.max(1, Math.trunc(workMinutes))),
+    breakMinutes: Math.min(60, Math.max(1, Math.trunc(breakMinutes)))
+  };
+  return saveConfigDoc(doc);
+}
+
+/**
+ * 从整份配置文档解析 `llm` 节（缺失 / 非字符串字段统一回退空串）。
+ *
+ * 注意：返回值含**明文 apiKey**，只允许在主进程内部（配置视图 / 聊天代理）使用，
+ * 不得直接返回给渲染进程。
+ * @param {Record<string, any>} [doc]
+ * @returns {{baseUrl:string, apiKey:string, model:string}}
+ */
+function readLlmSection(doc) {
+  const source = doc && typeof doc === 'object' ? doc : loadConfigDoc();
+  const section = source.llm && typeof source.llm === 'object' ? source.llm : {};
+  const text = (value) => (typeof value === 'string' ? value : '');
+  return {
+    baseUrl: text(section.baseUrl),
+    apiKey: text(section.apiKey),
+    model: text(section.model)
+  };
+}
+
+/**
+ * 写入 `llm` 节（RMW：仅替换 `llm` 节，其余键原样保留）。
+ * @param {{baseUrl:string, apiKey:string, model:string}} config
+ * @returns {boolean} 是否成功写盘
+ */
+function writeLlmSection(config) {
+  const doc = loadConfigDoc();
+  doc.llm = {
+    baseUrl: config.baseUrl,
+    apiKey: config.apiKey,
+    model: config.model
+  };
+  return saveConfigDoc(doc);
+}
+
+// ---------------------------------------------------------------------------
+// 主题配置（契约 C-THEME@1：config.json 顶层 theme 字段）
+// ---------------------------------------------------------------------------
+// 允许值仅 'dark' | 'beige'（区分大小写）。
+// 读取：缺失 / 非字符串 / 非法 → 'dark'，且绝不因读取而改写文件。
+// 写入：RMW —— 读整份 doc → 仅设置顶层 theme → 写回整份 doc；
+//       因此 llm / pomodoro / externalModels / importRoot 及其它未知键均原样保留。
+const THEME_DARK = 'dark';
+const THEME_BEIGE = 'beige';
+const DEFAULT_THEME = THEME_DARK;
+
+/**
+ * 是否为合法主题值（白名单，区分大小写）。
+ * @param {*} theme
+ * @returns {boolean}
+ */
+function isValidTheme(theme) {
+  return theme === THEME_DARK || theme === THEME_BEIGE;
+}
+
+/**
+ * 读取当前主题（config.json 顶层 theme，C-THEME@1.1）。
+ * 缺失 / 非字符串 / 非法值 → 'dark'；不因读取而改写配置文件。
+ * @returns {'dark'|'beige'}
+ */
+function readTheme() {
+  const doc = loadConfigDoc();
+  return isValidTheme(doc.theme) ? doc.theme : DEFAULT_THEME;
+}
+
+/**
+ * 写入主题（RMW：仅设置顶层 theme，其余键原样保留，C-THEME@1.2）。
+ * 非法值直接返回 false 且不写盘。
+ * @param {*} theme 'dark' | 'beige'
+ * @returns {boolean} 是否成功写盘
+ */
+function applyTheme(theme) {
+  if (!isValidTheme(theme)) return false;
+  const doc = loadConfigDoc();
+  doc.theme = theme;
+  return saveConfigDoc(doc);
+}
+
+// ---------------------------------------------------------------------------
+// 角色设定 / 气泡样式（契约 C-CHAT-PREFS@3：config.json 顶层 chat 节）
+// ---------------------------------------------------------------------------
+// 结构：{ petName, systemPrompt, bubbleTextColor, bubbleStrokeColor,
+//         bubbleFontFamily, bubbleFontSize, bubbleStrokeWidth }
+// 读取：文件缺失 / 损坏 / 字段非法 → 内存默认值，绝不写盘（不因读取改写文件）。
+//       读取期 `systemPrompt` 按同一份配置的 uiLanguage 解析为「有效默认提示词」，
+//       但不把解析结果回写（R1.5 / C-SYSTEM-PROMPT@1）。
+// 写入：**严格 RMW** —— 若文件存在但 JSON 损坏 / 顶层非对象则拒绝写入并返回 false，
+//       不覆盖原文件；正常时仅替换顶层 `chat` 节，保留 llm/theme/pomodoro/externalModels/
+//       importRoot 及其它未知键；写入保存用户原始 `systemPrompt`（不做默认替换）。
+// 归一化规则需与 Tauri（chat.rs）逐字一致。
+const DEFAULT_CHAT_PET_NAME = 'Moe';
+const CHAT_PET_NAME_MAX_CHARS = 32;
+const CHAT_SYSTEM_PROMPT_MAX_CHARS = 8000;
+const DEFAULT_CHAT_BUBBLE_COLOR = '#ffffff';
+const DEFAULT_CHAT_BUBBLE_STROKE_COLOR = '#000000';
+const CHAT_BUBBLE_COLOR_PATTERN = /^#[0-9a-fA-F]{6}$/;
+const DEFAULT_CHAT_BUBBLE_FONT = 'Microsoft YaHei';
+const CHAT_BUBBLE_FONT_MAX_CHARS = 64;
+/** 默认气泡字号（逻辑像素）。 */
+const DEFAULT_CHAT_BUBBLE_FONT_SIZE = 18;
+/** 旧版默认字号：读取视图遇到该值视为旧默认，迁移为新默认（不写盘）。 */
+const LEGACY_CHAT_BUBBLE_FONT_SIZE = 16;
+const CHAT_BUBBLE_FONT_SIZE_MIN = 12;
+const CHAT_BUBBLE_FONT_SIZE_MAX = 48;
+/** 默认气泡描边宽度（逻辑像素）；0 表示无描边、无描边阴影。 */
+const DEFAULT_CHAT_BUBBLE_STROKE_WIDTH = 0.4;
+/** 旧版默认描边宽度：读取视图遇到该值视为旧默认，迁移为新默认（不写盘）。 */
+const LEGACY_CHAT_BUBBLE_STROKE_WIDTH = 1.5;
+/** 描边宽度硬上限（另受字号/8 约束）。 */
+const CHAT_BUBBLE_STROKE_WIDTH_MAX = 4;
+
+/**
+ * 内置默认系统提示词（C-SYSTEM-PROMPT@1，必须与 Tauri 逐字一致）。
+ * 仅在读取期解析：stored 为空 / 等于旧默认时按当前 uiLanguage 返回，不写盘。
+ */
+const DEFAULT_SYSTEM_PROMPT_ZH =
+  '回答中不要使用 emoji；可以用颜文字。不要用「1、2、3」这类编号式总结，直接自然地聊天。';
+const DEFAULT_SYSTEM_PROMPT_EN =
+  'Do not use emoji in replies; kaomoji are okay. Do not use numbered summaries like 1, 2, 3; keep replies natural and conversational.';
+/** 已知「旧默认」提示词清单（迁移白名单）。历史核查：两壳此前默认均为空字符串。 */
+const LEGACY_DEFAULT_SYSTEM_PROMPTS = [''];
+
+/**
+ * 默认 chat 配置（每次返回新对象，避免调用方误改共享常量）。
+ *
+ * `systemPrompt` 保持**原始默认值空串**：解析成中/英默认只发生在读取视图，
+ * 避免任何写操作（如只改颜色）把某语言默认文本固化进 config.json。
+ * @returns {{petName:string, systemPrompt:string, bubbleTextColor:string,
+ *   bubbleStrokeColor:string, bubbleFontFamily:string, bubbleFontSize:number,
+ *   bubbleStrokeWidth:number}}
+ */
+function defaultChatPrefs() {
+  return {
+    petName: DEFAULT_CHAT_PET_NAME,
+    systemPrompt: '',
+    bubbleTextColor: DEFAULT_CHAT_BUBBLE_COLOR,
+    bubbleStrokeColor: DEFAULT_CHAT_BUBBLE_STROKE_COLOR,
+    bubbleFontFamily: DEFAULT_CHAT_BUBBLE_FONT,
+    bubbleFontSize: DEFAULT_CHAT_BUBBLE_FONT_SIZE,
+    bubbleStrokeWidth: DEFAULT_CHAT_BUBBLE_STROKE_WIDTH
+  };
+}
+
+/**
+ * 按 Unicode 码点截断（与 Tauri `chars().take(n)` 语义一致，避免拆断代理对）。
+ * @param {string} text
+ * @param {number} maxChars
+ * @returns {string}
+ */
+function truncateByCodePoints(text, maxChars) {
+  const chars = Array.from(typeof text === 'string' ? text : '');
+  if (chars.length <= maxChars) return chars.join('');
+  return chars.slice(0, maxChars).join('');
+}
+
+/**
+ * 归一化 petName：控制字符→空格，trim；空→'Moe'；超过 32 个 Unicode 码点截断。
+ * @param {*} value
+ * @returns {string}
+ */
+function normalizePetName(value) {
+  if (typeof value !== 'string') return DEFAULT_CHAT_PET_NAME;
+  const replaced = value.replace(/[\u0000-\u001F\u007F]/g, ' ');
+  let s = replaced.trim();
+  if (!s) return DEFAULT_CHAT_PET_NAME;
+  s = truncateByCodePoints(s, CHAT_PET_NAME_MAX_CHARS).trim();
+  return s || DEFAULT_CHAT_PET_NAME;
+}
+
+/**
+ * 归一化 systemPrompt：保留换行，仅用 trim 判空；空允许；超过 8000 个码点截断。
+ * @param {*} value
+ * @returns {string}
+ */
+function normalizeSystemPrompt(value) {
+  if (typeof value !== 'string') return '';
+  if (!value.trim()) return '';
+  return truncateByCodePoints(value, CHAT_SYSTEM_PROMPT_MAX_CHARS);
+}
+
+/**
+ * 解析「有效系统提示词」（C-SYSTEM-PROMPT@1，读取期解析，不写盘）。
+ *
+ * 规则：归一化后为空 / 命中旧默认清单 → 按 uiLanguage 返回内置默认（en→英文，其它→中文）；
+ * 否则原样保留用户自定义提示词（仅做长度截断与判空归一化）。
+ * @param {*} stored config.json 中保存的原始 systemPrompt
+ * @param {*} uiLanguage 'zh' | 'en'（非法值按 'zh' 处理）
+ * @returns {string}
+ */
+function resolveSystemPrompt(stored, uiLanguage) {
+  const s = normalizeSystemPrompt(stored);
+  const isLegacy = s.trim() === '' || LEGACY_DEFAULT_SYSTEM_PROMPTS.includes(s);
+  if (isLegacy) {
+    return uiLanguage === 'en' ? DEFAULT_SYSTEM_PROMPT_EN : DEFAULT_SYSTEM_PROMPT_ZH;
+  }
+  return s;
+}
+
+/**
+ * 归一化颜色值：仅接受 `^#[0-9a-fA-F]{6}$`，否则回退 `fallback`，统一小写保存。
+ * @param {*} value
+ * @param {string} fallback 非法 / 缺失时的默认颜色
+ * @returns {string}
+ */
+function normalizeBubbleColor(value, fallback) {
+  if (typeof value !== 'string') return fallback;
+  const s = value.trim();
+  if (!CHAT_BUBBLE_COLOR_PATTERN.test(s)) return fallback;
+  return s.toLowerCase();
+}
+
+/**
+ * 归一化气泡文字内色：仅接受 `^#[0-9a-fA-F]{6}$`，否则回退 '#ffffff'，统一小写保存。
+ * @param {*} value
+ * @returns {string}
+ */
+function normalizeBubbleTextColor(value) {
+  return normalizeBubbleColor(value, DEFAULT_CHAT_BUBBLE_COLOR);
+}
+
+/**
+ * 归一化气泡文字外色（描边 / 阴影色）：规则同 `bubbleTextColor`，默认 '#000000'。
+ * @param {*} value
+ * @returns {string}
+ */
+function normalizeBubbleStrokeColor(value) {
+  return normalizeBubbleColor(value, DEFAULT_CHAT_BUBBLE_STROKE_COLOR);
+}
+
+/**
+ * 归一化气泡字号：整数，非整数 / 缺失 / 非数字 → 18；<12 → 12；>48 → 48。
+ * @param {*} value
+ * @returns {number}
+ */
+function normalizeBubbleFontSize(value) {
+  if (typeof value !== 'number' || !Number.isFinite(value) || !Number.isInteger(value)) {
+    return DEFAULT_CHAT_BUBBLE_FONT_SIZE;
+  }
+  return Math.min(CHAT_BUBBLE_FONT_SIZE_MAX, Math.max(CHAT_BUBBLE_FONT_SIZE_MIN, value));
+}
+
+/**
+ * 归一化气泡描边宽度（C-CHAT-PREFS@3 纯函数；须与 Tauri / 前端同式）。
+ *
+ * 规则：非 number / 非有限数 → 0.4；先钳 0..4；再 `min(value, fontSize/8)`；
+ * 保留 1 位小数；0 合法（无描边）。字号非法时按默认 18 计算上限。
+ * @param {*} raw 用户输入的描边宽度
+ * @param {*} fontSize 同一气泡的字号（12–48 整数，非法→18）
+ * @returns {number}
+ */
+function normalizeStrokeWidth(raw, fontSize) {
+  let width = typeof raw === 'number' && Number.isFinite(raw) ? raw : DEFAULT_CHAT_BUBBLE_STROKE_WIDTH;
+  width = Math.min(CHAT_BUBBLE_STROKE_WIDTH_MAX, Math.max(0, width));
+  const fs = normalizeBubbleFontSize(fontSize);
+  width = Math.min(width, fs / 8);
+  return Math.round(width * 10) / 10;
+}
+
+/**
+ * 读取期字号迁移：字段值等于旧默认 16 → 新默认 18；缺失 / 非法 → 新默认；
+ * 其它值（用户自定义）按范围归一化原样保留。只影响读取视图，不写盘。
+ * @param {*} raw config.json 中保存的原始 bubbleFontSize
+ * @returns {number}
+ */
+function migrateLegacyBubbleFontSize(raw) {
+  if (
+    typeof raw === 'number' &&
+    Number.isFinite(raw) &&
+    Number.isInteger(raw) &&
+    raw === LEGACY_CHAT_BUBBLE_FONT_SIZE
+  ) {
+    return DEFAULT_CHAT_BUBBLE_FONT_SIZE;
+  }
+  return normalizeBubbleFontSize(raw);
+}
+
+/**
+ * 读取期描边迁移：字段值等于旧默认 1.5 → 新默认 0.4；缺失 / 非有限数 → 新默认；
+ * 其它值按最终字号重新钳制后保留。只影响读取视图，不写盘。
+ * 注意：先由 {@link migrateLegacyBubbleFontSize} 定稿字号，再按该字号钳制描边。
+ * @param {*} raw config.json 中保存的原始 bubbleStrokeWidth
+ * @param {number} fontSize 已定稿的字号
+ * @returns {number}
+ */
+function migrateLegacyStrokeWidth(raw, fontSize) {
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw === LEGACY_CHAT_BUBBLE_STROKE_WIDTH) {
+    return normalizeStrokeWidth(DEFAULT_CHAT_BUBBLE_STROKE_WIDTH, fontSize);
+  }
+  return normalizeStrokeWidth(raw, fontSize);
+}
+
+/**
+ * 归一化整份 chat 节（缺失/非对象 → 全默认）。
+ * @param {*} section
+ * @returns {{petName:string, systemPrompt:string, bubbleTextColor:string,
+ *   bubbleStrokeColor:string, bubbleFontFamily:string, bubbleFontSize:number}}
+ */
+function normalizeChatSection(section) {
+  const src = section && typeof section === 'object' && !Array.isArray(section) ? section : {};
+  const bubbleFontSize = normalizeBubbleFontSize(src.bubbleFontSize);
+  return {
+    petName: normalizePetName(src.petName),
+    systemPrompt: normalizeSystemPrompt(src.systemPrompt),
+    bubbleTextColor: normalizeBubbleTextColor(src.bubbleTextColor),
+    bubbleStrokeColor: normalizeBubbleStrokeColor(src.bubbleStrokeColor),
+    bubbleFontFamily: normalizeBubbleFontFamily(src.bubbleFontFamily),
+    bubbleFontSize,
+    // 描边与字号联动：先得字号再钳描边，保证读取/写入同式
+    bubbleStrokeWidth: normalizeStrokeWidth(src.bubbleStrokeWidth, bubbleFontSize)
+  };
+}
+
+/**
+ * 归一化气泡字体：trim；空→'Microsoft YaHei'；仅允许字母/数字/空格/中文/逗号/连字符/引号
+ * （过滤 `;{}` 等其余字符）；超过 64 个码点截断。
+ * @param {*} value
+ * @returns {string}
+ */
+function normalizeBubbleFontFamily(value) {
+  if (typeof value !== 'string') return DEFAULT_CHAT_BUBBLE_FONT;
+  let s = value.trim();
+  if (!s) return DEFAULT_CHAT_BUBBLE_FONT;
+  // 白名单：ASCII 字母/数字/空格、中文、半角/全角逗号、连字符、半角/弯引号；其余（含 ;{}）过滤
+  s = s.replace(/[^A-Za-z0-9 \u4e00-\u9fff,\uFF0C\-'"\u2018\u2019\u201C\u201D]/g, '');
+  s = s.trim();
+  if (!s) return DEFAULT_CHAT_BUBBLE_FONT;
+  s = truncateByCodePoints(s, CHAT_BUBBLE_FONT_MAX_CHARS).trim();
+  return s || DEFAULT_CHAT_BUBBLE_FONT;
+}
+
+/**
+
+ * 严格读取整份配置文档（供 RMW 写入使用，避免宽松读取静默清空已损坏的文件）。
+ *
+ * 语义：
+ *   - 文件不存在（ENOENT）→ `{}`（首次写入时可安全新建，目录由 saveConfigDoc 创建）；
+ *   - 文件存在但 JSON 解析失败 / 顶层非对象 → `null`（调用方必须拒绝写入，绝不能覆盖）。
+ * @returns {Record<string, any> | null}
+ */
+function readConfigDocStrict() {
   try {
-    const dir = app.getPath('userData');
+    const raw = fs.readFileSync(getConfigPath(), 'utf8');
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed;
+    return null; // 顶层非对象（数组 / null / 原始值）→ 视为损坏
+  } catch (err) {
+    if (err && err.code === 'ENOENT') return {};
+    return null; // 其它读取失败 / JSON 损坏 → 不可安全写入
+  }
+}
+
+/**
+ * 从整份配置文档读取 chat 节（**读取视图**：含旧默认迁移，永不写盘）。
+ *
+ * 迁移：字号旧默认 16 → 18、描边旧默认 1.5 → 0.4；缺失 / 非法 → 新默认；
+ * 用户自定义原样保留。依赖字段（字号）先定稿，再按最终字号迁移/钳制描边。
+ * 注意：返回的 `systemPrompt` 是**原始保存值**（可能为空），有效默认值由
+ * `resolveSystemPrompt` 在读取视图中解析。
+ * @param {Record<string, any>} [doc]
+ * @returns {{petName:string, systemPrompt:string, bubbleTextColor:string,
+ *   bubbleStrokeColor:string, bubbleFontFamily:string, bubbleFontSize:number,
+ *   bubbleStrokeWidth:number}}
+ */
+function readChatSection(doc) {
+  const source = doc && typeof doc === 'object' ? doc : loadConfigDoc();
+  const chat = normalizeChatSection(source.chat);
+  const rawChat = source.chat && typeof source.chat === 'object' && !Array.isArray(source.chat)
+    ? source.chat
+    : {};
+  // 依赖字段先定稿字号（含旧默认迁移），再按最终字号迁移 / 钳制描边。
+  const bubbleFontSize = migrateLegacyBubbleFontSize(rawChat.bubbleFontSize);
+  const bubbleStrokeWidth = migrateLegacyStrokeWidth(rawChat.bubbleStrokeWidth, bubbleFontSize);
+  return { ...chat, bubbleFontSize, bubbleStrokeWidth };
+}
+
+/**
+ * 写入整份 chat 节（严格 RMW：仅替换顶层 `chat`，其余键原样保留）。
+ * 文件损坏 / 顶层非对象 → 返回 false 且不改动文件。
+ * @param {*} section 待写入的 chat 节（内部归一化）
+ * @returns {boolean} 是否成功写盘
+ */
+function writeChatSection(section) {
+  const doc = readConfigDocStrict();
+  if (doc === null) return false;
+  // 保留 `chat` 内未知键（严格 RMW），仅用归一化后的已知字段覆盖
+  const base = doc.chat && typeof doc.chat === 'object' && !Array.isArray(doc.chat) ? doc.chat : {};
+  doc.chat = { ...base, ...normalizeChatSection(section) };
+  return saveConfigDoc(doc);
+}
+
+/**
+ * 读取 chat 配置视图（IPC `pet:get-chat-prefs` 返回值，C-CHAT-PREFS@3）。
+ *
+ * 永远返回归一化的七字段对象；`systemPrompt` 为按同一份配置 `uiLanguage`
+ * 解析后的**有效提示词**（空/旧默认 → 新默认，自定义保留）；不写盘。
+ * @returns {{petName:string, systemPrompt:string, bubbleTextColor:string,
+ *   bubbleStrokeColor:string, bubbleFontFamily:string, bubbleFontSize:number,
+ *   bubbleStrokeWidth:number}}
+ */
+function getChatPrefsView() {
+  const doc = loadConfigDoc();
+  const chat = readChatSection(doc);
+  const ui = normalizeUiSection(doc.ui);
+  return {
+    ...chat,
+    systemPrompt: resolveSystemPrompt(chat.systemPrompt, ui.uiLanguage)
+  };
+}
+
+/**
+ * 局部更新并持久化 chat 配置（IPC `pet:set-chat-prefs` 实现，C-CHAT-PREFS@3）。
+ *
+ * 语义：`patch` 可含任意白名单七字段；缺失字段保持原值；未知字段忽略。
+ * 字符串字段仅接受 string，字号/描边仅接受 number（归一化钳制）。
+ * `systemPrompt` 保存**原始值**（不做默认替换；空串允许）。
+ * 写入采用严格 RMW（损坏文件 → false，不覆盖）。返回是否成功写盘。
+ * @param {*} patch
+ * @returns {boolean}
+ */
+function applyChatPrefs(patch) {
+  const input = patch && typeof patch === 'object' && !Array.isArray(patch) ? patch : null;
+  if (!input) return false;
+  const doc = readConfigDocStrict();
+  if (doc === null) return false; // 损坏 / 顶层非对象：拒绝写入，保留原文件
+  const next = normalizeChatSection(doc.chat);
+  if (typeof input.petName === 'string') next.petName = normalizePetName(input.petName);
+  if (typeof input.systemPrompt === 'string') next.systemPrompt = normalizeSystemPrompt(input.systemPrompt);
+  if (typeof input.bubbleTextColor === 'string') next.bubbleTextColor = normalizeBubbleTextColor(input.bubbleTextColor);
+  if (typeof input.bubbleStrokeColor === 'string') next.bubbleStrokeColor = normalizeBubbleStrokeColor(input.bubbleStrokeColor);
+  if (typeof input.bubbleFontFamily === 'string') next.bubbleFontFamily = normalizeBubbleFontFamily(input.bubbleFontFamily);
+  if (typeof input.bubbleFontSize === 'number') {
+    next.bubbleFontSize = normalizeBubbleFontSize(input.bubbleFontSize);
+    // 字号变化后按新字号重新钳制当前描边（即使本次 patch 未显式提交描边）
+    next.bubbleStrokeWidth = normalizeStrokeWidth(next.bubbleStrokeWidth, next.bubbleFontSize);
+  }
+  if (typeof input.bubbleStrokeWidth === 'number') {
+    // 与字号联动钳制；若同批 patch 也改了字号，上面的赋值已先生效
+    next.bubbleStrokeWidth = normalizeStrokeWidth(input.bubbleStrokeWidth, next.bubbleFontSize);
+  }
+  // 保留 `chat` 内未知键（严格 RMW），仅用归一化后的已知字段覆盖
+  const base = doc.chat && typeof doc.chat === 'object' && !Array.isArray(doc.chat) ? doc.chat : {};
+  doc.chat = { ...base, ...next };
+  return saveConfigDoc(doc);
+}
+
+// ---------------------------------------------------------------------------
+// UI 偏好（契约 C-UI-PREFS@2 + showSettingsFab 增量：config.json 顶层 ui 节）
+// ---------------------------------------------------------------------------
+// 结构：{ uiLanguage: 'zh'|'en', chatStartupHintDismissed: boolean,
+//         chatOpenOnDoubleClick: boolean, showSettingsFab: boolean }
+// 读取：缺失 / 非法 → 默认值，且绝不因读取而改写文件。
+// 写入：**严格 RMW** —— 仅替换/合并顶层 `ui`，保留其它键（含 ui 内未知键）；
+//       文件损坏 / 顶层非对象 → false 且原文件字节不变；写入非法值 → false。
+const DEFAULT_UI_LANGUAGE = 'zh';
+const UI_LANGUAGES = new Set(['zh', 'en']);
+const DEFAULT_CHAT_STARTUP_HINT_DISMISSED = false;
+/** 双击角色打开聊天输入框的默认开关（R8.3）。 */
+const DEFAULT_CHAT_OPEN_ON_DOUBLE_CLICK = true;
+/** 主窗「设置」悬浮按钮的默认开关（默认不显示）。 */
+const DEFAULT_SHOW_SETTINGS_FAB = false;
+
+/**
+ * 默认 UI 偏好（每次返回新对象）。
+ * @returns {{uiLanguage:'zh'|'en', chatStartupHintDismissed:boolean,
+ *   chatOpenOnDoubleClick:boolean, showSettingsFab:boolean}}
+ */
+function defaultUiPrefs() {
+  return {
+    uiLanguage: DEFAULT_UI_LANGUAGE,
+    chatStartupHintDismissed: DEFAULT_CHAT_STARTUP_HINT_DISMISSED,
+    chatOpenOnDoubleClick: DEFAULT_CHAT_OPEN_ON_DOUBLE_CLICK,
+    showSettingsFab: DEFAULT_SHOW_SETTINGS_FAB
+  };
+}
+
+/**
+ * 归一化界面语言：仅接受 'zh' | 'en'，否则回退 'zh'。
+ * @param {*} value
+ * @returns {'zh'|'en'}
+ */
+function normalizeUiLanguage(value) {
+  return typeof value === 'string' && UI_LANGUAGES.has(value) ? value : DEFAULT_UI_LANGUAGE;
+}
+
+/**
+ * 归一化整份 ui 节（缺失/非对象 → 全默认；布尔字段缺失 → 各自默认）。
+ * @param {*} section
+ * @returns {{uiLanguage:'zh'|'en', chatStartupHintDismissed:boolean,
+ *   chatOpenOnDoubleClick:boolean, showSettingsFab:boolean}}
+ */
+function normalizeUiSection(section) {
+  const src = section && typeof section === 'object' && !Array.isArray(section) ? section : {};
+  return {
+    uiLanguage: normalizeUiLanguage(src.uiLanguage),
+    chatStartupHintDismissed: typeof src.chatStartupHintDismissed === 'boolean'
+      ? src.chatStartupHintDismissed
+      : DEFAULT_CHAT_STARTUP_HINT_DISMISSED,
+    chatOpenOnDoubleClick: typeof src.chatOpenOnDoubleClick === 'boolean'
+      ? src.chatOpenOnDoubleClick
+      : DEFAULT_CHAT_OPEN_ON_DOUBLE_CLICK,
+    showSettingsFab: typeof src.showSettingsFab === 'boolean'
+      ? src.showSettingsFab
+      : DEFAULT_SHOW_SETTINGS_FAB
+  };
+}
+
+/**
+ * 从整份配置文档读取 ui 节并归一化（省略 doc 时现读磁盘，宽松读取 → 损坏回退默认）。
+ * @param {Record<string, any>} [doc]
+ * @returns {{uiLanguage:'zh'|'en', chatStartupHintDismissed:boolean,
+ *   chatOpenOnDoubleClick:boolean, showSettingsFab:boolean}}
+ */
+function readUiSection(doc) {
+  const source = doc && typeof doc === 'object' ? doc : loadConfigDoc();
+  return normalizeUiSection(source.ui);
+}
+
+/**
+ * 读取 UI 偏好视图（IPC `pet:get-ui-prefs` 返回值）；永不写盘。
+ * @returns {{uiLanguage:'zh'|'en', chatStartupHintDismissed:boolean,
+ *   chatOpenOnDoubleClick:boolean, showSettingsFab:boolean}}
+ */
+function getUiPrefsView() {
+  return readUiSection(loadConfigDoc());
+}
+
+/**
+ * 局部更新并持久化 UI 偏好（IPC `pet:set-ui-prefs` 实现，C-UI-PREFS@2 + showSettingsFab）。
+ *
+ * 语义：`patch` 为对象；仅 4 个白名单字段参与；写入非法值（uiLanguage 非
+ * 'zh'/'en'、布尔字段非布尔）→ false 且不写盘；
+ * 严格 RMW（仅替换/合并顶层 ui，保留 ui 内未知键；损坏 JSON → false 不覆盖）。
+ * @param {*} patch
+ * @returns {boolean}
+ */
+function applyUiPrefs(patch) {
+  const input = patch && typeof patch === 'object' && !Array.isArray(patch) ? patch : null;
+  if (!input) return false;
+
+  const hasLanguage = Object.prototype.hasOwnProperty.call(input, 'uiLanguage');
+  const hasDismissed = Object.prototype.hasOwnProperty.call(input, 'chatStartupHintDismissed');
+  const hasDoubleClick = Object.prototype.hasOwnProperty.call(input, 'chatOpenOnDoubleClick');
+  const hasShowSettingsFab = Object.prototype.hasOwnProperty.call(input, 'showSettingsFab');
+  if (hasLanguage && (typeof input.uiLanguage !== 'string' || !UI_LANGUAGES.has(input.uiLanguage))) {
+    return false; // 写入非法语言：拒绝，不写盘
+  }
+  if (hasDismissed && typeof input.chatStartupHintDismissed !== 'boolean') {
+    return false; // 写入非布尔：拒绝，不写盘
+  }
+  if (hasDoubleClick && typeof input.chatOpenOnDoubleClick !== 'boolean') {
+    return false; // 写入非布尔：拒绝，不写盘
+  }
+  if (hasShowSettingsFab && typeof input.showSettingsFab !== 'boolean') {
+    return false; // 写入非布尔：拒绝，不写盘
+  }
+
+  const doc = readConfigDocStrict();
+  if (doc === null) return false; // 损坏 / 顶层非对象：拒绝写入，保留原文件
+  const next = normalizeUiSection(doc.ui);
+  if (hasLanguage) next.uiLanguage = input.uiLanguage;
+  if (hasDismissed) next.chatStartupHintDismissed = input.chatStartupHintDismissed;
+  if (hasDoubleClick) next.chatOpenOnDoubleClick = input.chatOpenOnDoubleClick;
+  if (hasShowSettingsFab) next.showSettingsFab = input.showSettingsFab;
+  // 保留 `ui` 内未知键（严格 RMW），仅覆盖白名单字段
+  const base = doc.ui && typeof doc.ui === 'object' && !Array.isArray(doc.ui) ? doc.ui : {};
+  doc.ui = { ...base, ...next };
+  return saveConfigDoc(doc);
+}
+
+// ---------------------------------------------------------------------------
+// AI 记忆存储（契约 C-MEMORY@1：userData/memory.json）
+// ---------------------------------------------------------------------------
+// 与 config.json 完全独立：不写入 config.json、不写 localStorage。
+// 读取：文件缺失 → 默认；JSON 损坏 / 顶层非对象 → 默认视图但标记 corrupt（所有写命令
+//       必须拒绝且不覆盖原文件）。
+// 写入：临时文件 + rename 原子替换；目录不存在时创建。
+// 隐私：不打印任何正文 / 摘要。
+const MEMORY_FILE_NAME = 'memory.json';
+const MEMORY_VERSION = 1;
+const MEMORY_DEFAULT_ENABLED = true;
+const MEMORY_DEFAULT_HISTORY_LIMIT = 20;
+const MEMORY_HISTORY_LIMIT_MIN = 0;
+const MEMORY_HISTORY_LIMIT_MAX = 50;
+const MEMORY_MAX_ITEMS = 200;
+const MEMORY_ITEM_CONTENT_MAX_CHARS = 4000;
+const MEMORY_SUMMARY_MAX_CHARS = 8000;
+const MEMORY_ROLES = new Set(['user', 'assistant']);
+
+/** memory.json 绝对路径（依赖 app ready 后的 userData 解析）。 */
+function getMemoryPath() {
+  return path.join(app.getPath('userData'), MEMORY_FILE_NAME);
+}
+
+/**
+ * 归一化记忆条数上限：有限数字 → 截断取整并钳制 0..50；其余 → 20。
+ * @param {*} value
+ * @returns {number}
+ */
+function normalizeMemoryHistoryLimit(value) {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return MEMORY_DEFAULT_HISTORY_LIMIT;
+  return Math.min(MEMORY_HISTORY_LIMIT_MAX, Math.max(MEMORY_HISTORY_LIMIT_MIN, Math.trunc(value)));
+}
+
+/**
+ * 归一化长期摘要：仅字符串；保留换行；≤8000 码点；非字符串 → 空串。
+ * @param {*} value
+ * @returns {string}
+ */
+function normalizeMemorySummary(value) {
+  if (typeof value !== 'string') return '';
+  return truncateByCodePoints(value, MEMORY_SUMMARY_MAX_CHARS);
+}
+
+/**
+ * 归一化记忆角色：仅 `user` / `assistant`，其余 → null（调用方丢弃该条）。
+ * @param {*} value
+ * @returns {'user'|'assistant'|null}
+ */
+function normalizeMemoryRole(value) {
+  return typeof value === 'string' && MEMORY_ROLES.has(value) ? value : null;
+}
+
+/**
+ * 归一化记忆正文：仅非空字符串；≤4000 码点；非法 → null（调用方丢弃）。
+ * @param {*} value
+ * @returns {string|null}
+ */
+function normalizeMemoryContent(value) {
+  if (typeof value !== 'string' || !value.trim()) return null;
+  return truncateByCodePoints(value, MEMORY_ITEM_CONTENT_MAX_CHARS);
+}
+
+/**
+ * 归一化 createdAtMs：有限正数 → 截断取整；其余 → 当前时间（毫秒）。
+ * @param {*} value
+ * @returns {number}
+ */
+function normalizeMemoryCreatedAtMs(value) {
+  if (typeof value === 'number' && Number.isFinite(value) && value > 0) return Math.trunc(value);
+  return Date.now();
+}
+
+/**
+ * 生成唯一记忆 id：`${createdAtMs}-${seq}`（同一批次 seq 递增）；
+ * 若与已有 id 冲突则继续递增，直到出现随机后缀兜底。
+ * @param {number} createdAtMs
+ * @param {Set<string>} usedIds 已占用 id（读写用）
+ * @param {{n:number}} seqRef 批次内全局序号引用
+ * @returns {string}
+ */
+function createMemoryId(createdAtMs, usedIds, seqRef) {
+  const state = seqRef && typeof seqRef.n === 'number' ? seqRef : { n: 0 };
+  for (let i = 0; i < 1000; i += 1) {
+    state.n += 1;
+    const candidate = `${createdAtMs}-${state.n}`;
+    if (!usedIds.has(candidate)) return candidate;
+  }
+  // 极端兜底：同毫秒内已被占用过多（或重启后历史 id 恰好撞车）→ 随机后缀
+  let candidate = '';
+  do {
+    candidate = `${createdAtMs}-${Math.random().toString(36).slice(2, 8)}`;
+  } while (usedIds.has(candidate));
+  return candidate;
+}
+
+/**
+ * 默认记忆文档（每次返回新对象）。
+ * @returns {{version:number, enabled:boolean, historyLimit:number, summary:string,
+ *   history:Array<{id:string,role:string,content:string,createdAtMs:number}>}}
+ */
+function createDefaultMemoryDoc() {
+  return {
+    version: MEMORY_VERSION,
+    enabled: MEMORY_DEFAULT_ENABLED,
+    historyLimit: MEMORY_DEFAULT_HISTORY_LIMIT,
+    summary: '',
+    history: []
+  };
+}
+
+/**
+ * 归一化整份记忆文档：过滤非法 role / 空 content 项，按 createdAtMs 升序，
+ * 超过 200 条从最旧淘汰；补齐缺失 / 冲突 id（保证唯一）。
+ * @param {*} raw JSON.parse 结果
+ * @returns {{version:number, enabled:boolean, historyLimit:number, summary:string,
+ *   history:Array<{id:string,role:string,content:string,createdAtMs:number}>}}
+ */
+function normalizeMemoryDoc(raw) {
+  const src = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+  const list = Array.isArray(src.history) ? src.history : [];
+
+  const valid = [];
+  for (const item of list) {
+    if (!item || typeof item !== 'object') continue;
+    const role = normalizeMemoryRole(item.role);
+    const content = normalizeMemoryContent(item.content);
+    if (!role || content === null) continue;
+    const createdAtMs = normalizeMemoryCreatedAtMs(item.createdAtMs);
+    const existingId = typeof item.id === 'string' && item.id.trim() ? item.id.trim() : '';
+    valid.push({ id: existingId, role, content, createdAtMs });
+  }
+
+  valid.sort((a, b) => a.createdAtMs - b.createdAtMs);
+  const kept = valid.length > MEMORY_MAX_ITEMS ? valid.slice(-MEMORY_MAX_ITEMS) : valid;
+
+  const usedIds = new Set();
+  const seqRef = { n: 0 };
+  const history = [];
+  for (const item of kept) {
+    let id = item.id;
+    if (!id || usedIds.has(id)) id = createMemoryId(item.createdAtMs, usedIds, seqRef);
+    usedIds.add(id);
+    history.push({ id, role: item.role, content: item.content, createdAtMs: item.createdAtMs });
+  }
+
+  return {
+    version: MEMORY_VERSION,
+    enabled: typeof src.enabled === 'boolean' ? src.enabled : MEMORY_DEFAULT_ENABLED,
+    historyLimit: normalizeMemoryHistoryLimit(src.historyLimit),
+    summary: normalizeMemorySummary(src.summary),
+    history
+  };
+}
+
+/**
+ * 读取记忆文档。
+ * @returns {{doc:object, corrupt:boolean}}
+ *   - 文件不存在 / 可正常解析 → corrupt=false（写命令可新建 / 更新）；
+ *   - 读取失败（非 ENOENT）/ JSON 损坏 / 顶层非对象 → corrupt=true（写命令必须拒绝）。
+ */
+function readMemoryDoc() {
+  let raw;
+  try {
+    raw = fs.readFileSync(getMemoryPath(), 'utf8');
+  } catch (err) {
+    if (err && err.code === 'ENOENT') return { doc: createDefaultMemoryDoc(), corrupt: false };
+    return { doc: createDefaultMemoryDoc(), corrupt: true };
+  }
+  try {
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return { doc: createDefaultMemoryDoc(), corrupt: true };
+    }
+    return { doc: normalizeMemoryDoc(parsed), corrupt: false };
+  } catch (_err) {
+    return { doc: createDefaultMemoryDoc(), corrupt: true };
+  }
+}
+
+/**
+ * 记忆文档 → 对前端的只读视图（MemoryStateView，camelCase；不含 version）。
+ * @param {object} doc
+ * @returns {{enabled:boolean, historyLimit:number, summary:string,
+ *   history:Array<{id:string,role:string,content:string,createdAtMs:number}>}}
+ */
+function toMemoryStateView(doc) {
+  const src = doc && typeof doc === 'object' ? doc : createDefaultMemoryDoc();
+  return {
+    enabled: typeof src.enabled === 'boolean' ? src.enabled : MEMORY_DEFAULT_ENABLED,
+    historyLimit: normalizeMemoryHistoryLimit(src.historyLimit),
+    summary: normalizeMemorySummary(src.summary),
+    history: Array.isArray(src.history)
+      ? src.history.map((item) => ({
+        id: item.id,
+        role: item.role,
+        content: item.content,
+        createdAtMs: item.createdAtMs
+      }))
+      : []
+  };
+}
+
+/** 默认记忆视图（文件缺失 / 损坏时的读取回退，不写盘）。 */
+function defaultMemoryStateView() {
+  return toMemoryStateView(createDefaultMemoryDoc());
+}
+
+/**
+ * 读取记忆状态视图（IPC `pet:get-memory-state` 实现，C-MEMORY@1）。
+ * 永不抛错；缺失 / 损坏 → 默认视图且不写盘。
+ * @returns {object}
+ */
+function getMemoryStateView() {
+  return toMemoryStateView(readMemoryDoc().doc);
+}
+
+/**
+ * 原子写入整份记忆文档（临时文件 → rename）。
+ * @param {object} doc
+ * @returns {boolean}
+ */
+function writeMemoryDoc(doc) {
+  const target = getMemoryPath();
+  const dir = path.dirname(target);
+  const tmp = path.join(
+    dir,
+    `.${MEMORY_FILE_NAME}.${process.pid}.${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}.tmp`
+  );
+  try {
     fs.mkdirSync(dir, { recursive: true });
-    fs.writeFileSync(
-      getConfigPath(),
-      JSON.stringify(
-        {
-          externalModels: EXTERNAL_MODELS.map((r) => ({ id: r.id, path: r.path })),
-          importRoot: IMPORT_ROOT // string | null
-        },
-        null,
-        2
-      ),
-      'utf8'
-    );
+    fs.writeFileSync(tmp, JSON.stringify(doc, null, 2), 'utf8');
+    fs.renameSync(tmp, target);
     return true;
   } catch (err) {
-    console.error('[main] 保存配置失败：', err);
+    try {
+      if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
+    } catch (_cleanupErr) {
+      // 清理临时文件失败不影响结果（下次启动前不会被读取）
+    }
+    console.error('[main] 写入记忆文件失败：', err && err.message);
     return false;
+  }
+}
+
+/**
+ * 严格读改写记忆文档：文件损坏 → 直接 false（不覆盖）；mutator 返回 false → false。
+ * @param {(doc:object)=>boolean|void} mutator
+ * @returns {boolean}
+ */
+function mutateMemoryDoc(mutator) {
+  const { doc, corrupt } = readMemoryDoc();
+  if (corrupt) return false; // 损坏文件：拒绝写，保留原文件
+  let result;
+  try {
+    result = mutator(doc);
+  } catch (err) {
+    console.error('[main] 更新记忆失败：', err && err.message);
+    return false;
+  }
+  if (result === false) return false;
+  doc.version = MEMORY_VERSION;
+  return writeMemoryDoc(doc);
+}
+
+/**
+ * 更新记忆设置（IPC `pet:set-memory-settings`，C-MEMORY@1）。
+ * 仅布尔 enabled / 有限数字 historyLimit 参与；无有效字段或非法 → false。
+ * @param {*} patch
+ * @returns {boolean}
+ */
+function setMemorySettings(patch) {
+  const input = patch && typeof patch === 'object' && !Array.isArray(patch) ? patch : null;
+  if (!input) return false;
+  const hasEnabled = Object.prototype.hasOwnProperty.call(input, 'enabled');
+  const hasLimit = Object.prototype.hasOwnProperty.call(input, 'historyLimit');
+  if (hasEnabled && typeof input.enabled !== 'boolean') return false;
+  if (hasLimit && (typeof input.historyLimit !== 'number' || !Number.isFinite(input.historyLimit))) {
+    return false;
+  }
+  if (!hasEnabled && !hasLimit) return false;
+  return mutateMemoryDoc((doc) => {
+    if (hasEnabled) doc.enabled = input.enabled;
+    if (hasLimit) doc.historyLimit = normalizeMemoryHistoryLimit(input.historyLimit);
+  });
+}
+
+/**
+ * 追加记忆条目（IPC `pet:append-memory-items`，C-MEMORY@1）。
+ * 过滤非法 role / 空 content；每条截断 4000；追加后裁剪到 200；至少 1 条有效才写。
+ * @param {*} items
+ * @returns {boolean}
+ */
+function appendMemoryItems(items) {
+  const list = Array.isArray(items) ? items : [];
+  const prepared = [];
+  for (const item of list) {
+    if (!item || typeof item !== 'object') continue;
+    const role = normalizeMemoryRole(item.role);
+    const content = normalizeMemoryContent(item.content);
+    if (!role || content === null) continue;
+    prepared.push({ role, content });
+  }
+  if (prepared.length === 0) return false;
+
+  return mutateMemoryDoc((doc) => {
+    const usedIds = new Set(doc.history.map((item) => item.id));
+    const seqRef = { n: 0 };
+    for (const entry of prepared) {
+      const createdAtMs = Date.now();
+      const id = createMemoryId(createdAtMs, usedIds, seqRef);
+      usedIds.add(id);
+      doc.history.push({ id, role: entry.role, content: entry.content, createdAtMs });
+    }
+    if (doc.history.length > MEMORY_MAX_ITEMS) {
+      doc.history = doc.history.slice(-MEMORY_MAX_ITEMS);
+    }
+  });
+}
+
+/**
+ * 按 id 删除单条记忆（IPC `pet:delete-memory-item`）；找不到 → false 且不写。
+ * @param {*} id
+ * @returns {boolean}
+ */
+function deleteMemoryItem(id) {
+  if (typeof id !== 'string' || !id.trim()) return false;
+  const target = id.trim();
+  return mutateMemoryDoc((doc) => {
+    const index = doc.history.findIndex((item) => item.id === target);
+    if (index < 0) return false;
+    doc.history.splice(index, 1);
+  });
+}
+
+/**
+ * 清空对话历史（IPC `pet:clear-memory-history`）；保留 enabled / historyLimit / summary。
+ * @returns {boolean}
+ */
+function clearMemoryHistory() {
+  return mutateMemoryDoc((doc) => {
+    doc.history = [];
+  });
+}
+
+/**
+ * 写入长期摘要（IPC `pet:set-memory-summary`）；空串表示清空；非字符串 → false。
+ * @param {*} summary
+ * @returns {boolean}
+ */
+function setMemorySummary(summary) {
+  if (typeof summary !== 'string') return false;
+  const next = normalizeMemorySummary(summary);
+  return mutateMemoryDoc((doc) => {
+    doc.summary = next;
+  });
+}
+
+/**
+ * 清空全部记忆（IPC `pet:clear-all-memory`）：历史置空 + 摘要置空；保留 enabled / historyLimit。
+ * @returns {boolean}
+ */
+function clearAllMemory() {
+  return mutateMemoryDoc((doc) => {
+    doc.history = [];
+    doc.summary = '';
+  });
+}
+
+// ---------------------------------------------------------------------------
+// 检查更新（契约 C-UPDATE-CHECK@1：仅提示，不下载 / 不安装 / 不写配置）
+// ---------------------------------------------------------------------------
+const UPDATE_REPOSITORY = 'Aerdgareo/MoeDesktopPet';
+const UPDATE_RELEASES_LATEST_URL = `https://github.com/${UPDATE_REPOSITORY}/releases/latest`;
+const UPDATE_API_LATEST_URL = `https://api.github.com/repos/${UPDATE_REPOSITORY}/releases/latest`;
+const UPDATE_TIMEOUT_MS = 8000;
+const UPDATE_MAX_RESPONSE_BYTES = 1024 * 1024;
+
+/**
+ * 解析 `major.minor.patch` 版本号（允许前缀 `v`、允许 `-prerelease` / `+build` 后缀）。
+ * @param {*} raw
+ * @returns {[number, number, number]|null}
+ */
+function parseSemver(raw) {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim().replace(/^v/i, '');
+  const match = /^(\d+)\.(\d+)\.(\d+)(?:[-+][0-9A-Za-z.-]+)?$/.exec(trimmed);
+  if (!match) return null;
+  return [Number(match[1]), Number(match[2]), Number(match[3])];
+}
+
+/**
+ * 比较两个已解析版本：a>b → 1；a<b → -1；相等 → 0。
+ * @param {number[]} a
+ * @param {number[]} b
+ * @returns {number}
+ */
+function compareSemver(a, b) {
+  for (let i = 0; i < 3; i += 1) {
+    const left = a[i] || 0;
+    const right = b[i] || 0;
+    if (left > right) return 1;
+    if (left < right) return -1;
+  }
+  return 0;
+}
+
+/**
+ * 构造 UpdateResult（三态固定形状；status=error 时 error 必为非空脱敏文本）。
+ * @param {'update'|'latest'|'error'} status
+ * @param {string} currentVersion
+ * @param {string} [latestVersion]
+ * @param {string} [error]
+ * @returns {{status:string, currentVersion:string, latestVersion?:string, releaseUrl:string, error?:string}}
+ */
+function buildUpdateResult(status, currentVersion, latestVersion, error) {
+  const result = { status, currentVersion, releaseUrl: UPDATE_RELEASES_LATEST_URL };
+  if (typeof latestVersion === 'string' && latestVersion) result.latestVersion = latestVersion;
+  if (status === 'error') result.error = error || '网络失败';
+  return result;
+}
+
+/**
+ * GET GitHub latest release（https、8s 超时、固定 User-Agent、限制响应体大小）。
+ * 任何失败都 resolve { ok:false }，不 reject。
+ * @returns {Promise<{ok:boolean, body?:string}>}
+ */
+function fetchLatestReleaseBody() {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      resolve(value);
+    };
+    let req;
+    try {
+      req = https.get(
+        UPDATE_API_LATEST_URL,
+        {
+          headers: {
+            Accept: 'application/vnd.github+json',
+            'User-Agent': 'MoeDesktopPet'
+          }
+        },
+        (res) => {
+          const status = res.statusCode || 0;
+          if (status < 200 || status >= 300) {
+            res.resume();
+            finish({ ok: false });
+            return;
+          }
+          let body = '';
+          let bytes = 0;
+          res.setEncoding('utf8');
+          res.on('data', (chunk) => {
+            bytes += Buffer.byteLength(chunk, 'utf8');
+            if (bytes > UPDATE_MAX_RESPONSE_BYTES) {
+              res.destroy();
+              finish({ ok: false });
+              return;
+            }
+            body += chunk;
+          });
+          res.on('end', () => finish({ ok: true, body }));
+          res.on('error', () => finish({ ok: false }));
+        }
+      );
+    } catch (_err) {
+      finish({ ok: false });
+      return;
+    }
+    req.setTimeout(UPDATE_TIMEOUT_MS, () => {
+      req.destroy();
+      finish({ ok: false });
+    });
+    req.on('error', () => finish({ ok: false }));
+  });
+}
+
+/**
+ * 检查 GitHub 最新 release（IPC `pet:check-latest-release` 实现，C-UPDATE-CHECK@1）。
+ * 永不抛错；三态 `update` / `latest` / `error`；不下载 / 不安装 / 不写配置。
+ * @returns {Promise<object>}
+ */
+async function checkLatestRelease() {
+  const currentVersion = getAppVersion();
+  try {
+    const current = parseSemver(currentVersion);
+    if (!current) return buildUpdateResult('error', currentVersion, undefined, '当前版本无法解析');
+
+    const response = await fetchLatestReleaseBody();
+    if (!response || response.ok !== true) {
+      return buildUpdateResult('error', currentVersion, undefined, '网络失败');
+    }
+
+    let parsed;
+    try {
+      parsed = JSON.parse(response.body || '');
+    } catch (_err) {
+      return buildUpdateResult('error', currentVersion, undefined, '网络失败');
+    }
+
+    const tagName = parsed && typeof parsed.tag_name === 'string' ? parsed.tag_name : '';
+    const latest = parseSemver(tagName);
+    if (!latest) return buildUpdateResult('error', currentVersion, undefined, '版本号无法解析');
+
+    const latestVersion = tagName.trim().replace(/^v/i, '');
+    const comparison = compareSemver(latest, current);
+    return buildUpdateResult(comparison > 0 ? 'update' : 'latest', currentVersion, latestVersion);
+  } catch (_err) {
+    return buildUpdateResult('error', currentVersion, undefined, '网络失败');
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 系统浏览器打开白名单外链（契约 C-EXTERNAL-LINK@1）
+// ---------------------------------------------------------------------------
+/** 唯一允许的 URL 前缀（含 /releases/latest 等子路径）。 */
+const EXTERNAL_URL_ALLOWED_PREFIX = `https://github.com/${UPDATE_REPOSITORY}`;
+const EXTERNAL_URL_MAX_LENGTH = 2048;
+
+/**
+ * 校验外部链接是否在白名单内（纯函数）。
+ * @param {*} url
+ * @returns {boolean}
+ */
+function isAllowedExternalUrl(url) {
+  if (typeof url !== 'string') return false;
+  const trimmed = url.trim();
+  if (!trimmed || trimmed.length > EXTERNAL_URL_MAX_LENGTH) return false;
+  return trimmed.startsWith(EXTERNAL_URL_ALLOWED_PREFIX);
+}
+
+/**
+ * 用系统默认浏览器打开白名单链接（IPC `pet:open-external-url` 实现，C-EXTERNAL-LINK@1）。
+ * 非白名单 → false 且不调用；`shell.openExternal` 异常 → false。不打开应用内窗口、不改配置。
+ * @param {*} url
+ * @returns {Promise<boolean>}
+ */
+async function openExternalUrl(url) {
+  if (!isAllowedExternalUrl(url)) return false;
+  try {
+    await shell.openExternal(url.trim());
+    return true;
+  } catch (err) {
+    console.warn('[main] 打开外部链接失败：', err && err.message);
+    return false;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 真实应用版本（契约 C-APP-INFO@1）
+// ---------------------------------------------------------------------------
+/**
+ * 读取运行时真实版本（IPC `pet:get-app-version`）；异常回退 '1.1.0'。
+ * @returns {string}
+ */
+function getAppVersion() {
+  try {
+    const version = app.getVersion();
+    return typeof version === 'string' && version ? version : '1.1.0';
+  } catch (_err) {
+    return '1.1.0';
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 系统字体枚举（契约 C-FONT-LIST@1）
+// ---------------------------------------------------------------------------
+// 零新依赖：通过 PowerShell 读取 Windows 字体注册表（HKLM/HKCU）的 Fonts 值名。
+// 进程内缓存：成功缓存整个进程生命周期；失败缓存 60s（避免每次打开都卡 15s）。
+// 任何异常都返回内置默认列表 { fonts, fallback:true }，不抛错、不阻塞 UI。
+const DEFAULT_SYSTEM_FONTS = Object.freeze([
+  'Microsoft YaHei',
+  'SimSun',
+  'SimHei',
+  'KaiTi',
+  'Arial',
+  'Segoe UI',
+  'Consolas',
+  'Times New Roman'
+]);
+const SYSTEM_FONT_MAX_ITEMS = 500;
+const SYSTEM_FONT_MAX_CHARS = 128;
+const FONT_ENUM_TIMEOUT_MS = 15000;
+const FONT_CACHE_FAILURE_TTL_MS = 60 * 1000;
+const FONT_REGISTRY_PATHS = [
+  'HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Fonts',
+  'HKCU:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Fonts'
+];
+
+/** 进程内字体缓存：{ value: {fonts:string[],fallback:boolean}, expiresAt:number } | null */
+let systemFontsCache = null;
+
+/**
+ * 构造读取字体注册表的 PowerShell 脚本（单行；-NoProfile -NonInteractive 执行）。
+ * @returns {string}
+ */
+function buildFontEnumerationScript() {
+  const paths = FONT_REGISTRY_PATHS.map((p) => `'${p.replace(/'/g, "''")}'`).join(',');
+  return [
+    `$paths = @(${paths});`,
+    'foreach ($p in $paths) {',
+    '  if (Test-Path -LiteralPath $p) {',
+    '    $item = Get-Item -LiteralPath $p;',
+    '    foreach ($name in $item.GetValueNames()) { if ($name) { Write-Output $name } }',
+    '  }',
+    '}'
+  ].join(' ');
+}
+
+/**
+ * 去掉字体注册表值名中的 `(TrueType)` / `(OpenType)` 后缀。
+ * @param {string} name
+ * @returns {string}
+ */
+function stripFontSuffix(name) {
+  if (typeof name !== 'string') return '';
+  return name.replace(/\s*\((?:TrueType|OpenType)\)\s*$/i, '').trim();
+}
+
+/**
+ * 解析 PowerShell 输出（每行一个字体名），去后缀、丢弃空行。
+ * @param {string} stdout
+ * @returns {string[]}
+ */
+function parseFontRegistryOutput(stdout) {
+  if (typeof stdout !== 'string') return [];
+  return stdout
+    .split(/\r?\n/)
+    .map(stripFontSuffix)
+    .filter((name) => !!name);
+}
+
+/**
+ * 清洗字体清单：trim；丢弃空串与长度 >128 的项；大小写不敏感去重；
+ * 按 `localeCompare('en')` 排序；截断到 500。
+ * @param {*} rawList
+ * @returns {string[]}
+ */
+function cleanSystemFontList(rawList) {
+  const list = Array.isArray(rawList) ? rawList : [];
+  const seen = new Set();
+  const cleaned = [];
+  for (const raw of list) {
+    if (typeof raw !== 'string') continue;
+    const name = raw.trim();
+    if (!name) continue;
+    if (Array.from(name).length > SYSTEM_FONT_MAX_CHARS) continue;
+    const key = name.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    cleaned.push(name);
+  }
+  cleaned.sort((a, b) => a.localeCompare(b, 'en'));
+  return cleaned.slice(0, SYSTEM_FONT_MAX_ITEMS);
+}
+
+/**
+ * 内置默认字体结果（fallback=true）。
+ * @returns {{fonts:string[], fallback:boolean}}
+ */
+function defaultSystemFontList() {
+  return { fonts: DEFAULT_SYSTEM_FONTS.slice(), fallback: true };
+}
+
+/**
+ * 通过 PowerShell 枚举系统字体（15s 超时；失败返回空数组）。
+ * @returns {Promise<string[]>}
+ */
+function enumerateSystemFontsViaPowerShell() {
+  return new Promise((resolve) => {
+    try {
+      execFile(
+        'powershell.exe',
+        ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', buildFontEnumerationScript()],
+        { windowsHide: true, timeout: FONT_ENUM_TIMEOUT_MS, maxBuffer: 4 * 1024 * 1024 },
+        (err, stdout) => {
+          if (err) {
+            resolve([]);
+            return;
+          }
+          resolve(parseFontRegistryOutput(String(stdout || '')));
+        }
+      );
+    } catch (_err) {
+      resolve([]);
+    }
+  });
+}
+
+/**
+ * 克隆字体结果，避免调用方（含测试钩子）篡改进程内缓存。
+ * @param {{fonts:string[], fallback:boolean}} value
+ * @returns {{fonts:string[], fallback:boolean}}
+ */
+function cloneSystemFontList(value) {
+  const fonts = value && Array.isArray(value.fonts) ? value.fonts.slice() : DEFAULT_SYSTEM_FONTS.slice();
+  return { fonts, fallback: !!(value && value.fallback) };
+}
+
+/**
+ * 列出系统字体（IPC `pet:list-system-fonts`）；进程内缓存，失败降级为默认列表。
+ * 永不抛出。
+ * @returns {Promise<{fonts:string[], fallback:boolean}>}
+ */
+async function listSystemFonts() {
+  const now = Date.now();
+  if (systemFontsCache && systemFontsCache.expiresAt > now) {
+    return cloneSystemFontList(systemFontsCache.value);
+  }
+
+  let result;
+  try {
+    const cleaned = cleanSystemFontList(await enumerateSystemFontsViaPowerShell());
+    if (cleaned.length > 0) {
+      result = { fonts: cleaned, fallback: false };
+      systemFontsCache = { value: result, expiresAt: Infinity };
+    } else {
+      result = defaultSystemFontList();
+      systemFontsCache = { value: result, expiresAt: now + FONT_CACHE_FAILURE_TTL_MS };
+    }
+  } catch (_err) {
+    result = defaultSystemFontList();
+    systemFontsCache = { value: result, expiresAt: now + FONT_CACHE_FAILURE_TTL_MS };
+  }
+  return cloneSystemFontList(result);
+}
+
+// ---------------------------------------------------------------------------
+// 聊天记录导出（契约 C-CHAT-EXPORT@1）
+// ---------------------------------------------------------------------------
+// 分层职责：前端构建并脱敏正文；后端只做参数校验 → 系统保存对话框 → UTF-8 写文件。
+// 本层不格式化内容、不读取 chat 配置、不打印正文。
+const CHAT_EXPORT_FORMATS = new Set(['txt', 'json', 'md']);
+const CHAT_EXPORT_MAX_BYTES = 2 * 1024 * 1024;
+const CHAT_EXPORT_FILENAME_MAX_CHARS = 120;
+const CHAT_EXPORT_ERROR = '保存聊天记录失败';
+
+/**
+ * 归一化导出格式：小写后必须在 {txt,json,md}；否则 null。
+ * @param {*} value
+ * @returns {'txt'|'json'|'md'|null}
+ */
+function normalizeChatExportFormat(value) {
+  if (typeof value !== 'string') return null;
+  const format = value.trim().toLowerCase();
+  return CHAT_EXPORT_FORMATS.has(format) ? format : null;
+}
+
+/**
+ * 清洗导出文件名：仅取 basename、去非法字符、长度 ≤120；扩展名不匹配时按 format 追加。
+ * @param {*} value 前端建议文件名
+ * @param {'txt'|'json'|'md'} format 已归一化格式
+ * @returns {string}
+ */
+function sanitizeChatExportFileName(value, format) {
+  const ext = `.${format}`;
+  let base = typeof value === 'string' ? value.trim() : '';
+  base = base.replace(/^.*[\\/]/, ''); // 仅取 basename，防目录穿越
+  base = base.replace(/[\u0000-\u001F<>:"|?*]/g, '').trim(); // 去除 Windows 非法文件名字符
+  if (!base) base = `MoeDesktopPet-chat${ext}`;
+  if (!base.toLowerCase().endsWith(ext)) base += ext;
+  if (base.toLowerCase() === ext) base = `MoeDesktopPet-chat${ext}`;
+  if (Array.from(base).length > CHAT_EXPORT_FILENAME_MAX_CHARS) {
+    const stem = base.slice(0, Math.max(0, base.length - ext.length));
+    base = truncateByCodePoints(stem, CHAT_EXPORT_FILENAME_MAX_CHARS - ext.length) + ext;
+  }
+  return base;
+}
+
+/**
+ * 校验导出入参（纯函数）：对象、白名单格式、非空且 ≤2MB（UTF-8 字节）、文件名清洗。
+ * @param {*} payload { content, format, defaultFileName }
+ * @returns {{content:string, format:'txt'|'json'|'md', fileName:string} | null}
+ */
+function validateChatExportPayload(payload) {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return null;
+  const format = normalizeChatExportFormat(payload.format);
+  if (!format) return null;
+  if (typeof payload.content !== 'string' || payload.content.length === 0) return null;
+  if (Buffer.byteLength(payload.content, 'utf8') > CHAT_EXPORT_MAX_BYTES) return null;
+  return {
+    content: payload.content,
+    format,
+    fileName: sanitizeChatExportFileName(payload.defaultFileName, format)
+  };
+}
+
+/**
+ * 保存聊天记录（IPC `pet:save-chat-export` 实现）。
+ *
+ * 语义：校验失败 / 写盘失败 → `{ok:false,canceled:false,error:'保存聊天记录失败'}`；
+ * 用户取消 → `{ok:true,canceled:true}`；成功 → `{ok:true,canceled:false,path}`。
+ * 日志不含正文 / Key / 完整路径以外的敏感信息。
+ * @param {Electron.IpcMainInvokeEvent} event
+ * @param {*} payload
+ * @returns {Promise<{ok:boolean, canceled:boolean, path?:string, error?:string}>}
+ */
+async function saveChatExport(event, payload) {
+  const validated = validateChatExportPayload(payload);
+  if (!validated) {
+    return { ok: false, canceled: false, error: CHAT_EXPORT_ERROR };
+  }
+
+  try {
+    const owner = event && event.sender ? BrowserWindow.fromWebContents(event.sender) : null;
+    const result = await dialog.showSaveDialog(owner || mainWindow || undefined, {
+      title: '保存聊天记录',
+      defaultPath: validated.fileName,
+      filters: [
+        { name: 'Text', extensions: ['txt'] },
+        { name: 'JSON', extensions: ['json'] },
+        { name: 'Markdown', extensions: ['md'] }
+      ]
+    });
+
+    if (!result || result.canceled === true || typeof result.filePath !== 'string' || !result.filePath) {
+      return { ok: true, canceled: true };
+    }
+
+    // 导出目录缺失时创建（用户手输不存在的深层路径也能落盘），与 Tauri 端 `create_dir_all` 对齐。
+    await fs.promises.mkdir(path.dirname(result.filePath), { recursive: true });
+    await fs.promises.writeFile(result.filePath, validated.content, 'utf8');
+    return { ok: true, canceled: false, path: result.filePath };
+  } catch (err) {
+    console.error('[main] 保存聊天记录失败：', err && err.message);
+    return { ok: false, canceled: false, error: CHAT_EXPORT_ERROR };
   }
 }
 
@@ -390,7 +1894,7 @@ function buildFallbackHtml() {
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8" />
-<title>Desktop Pet</title>
+<title>MoeDesktopPet</title>
 <style>
   html, body { margin: 0; height: 100%; background: rgba(20, 24, 34, 0.85);
     font-family: "Microsoft YaHei", system-ui, sans-serif; color: #e6e9f0; }
@@ -409,6 +1913,1074 @@ function buildFallbackHtml() {
   </div>
 </body>
 </html>`;
+}
+
+// ---------------------------------------------------------------------------
+// 独立设置窗口（契约 C-SETTINGS-WINDOW-SHELL@1）
+// ---------------------------------------------------------------------------
+// 普通应用窗口（非透明、含系统标题栏、可缩放、默认非置顶、任务栏可见）；
+// 单例：已存在则 show + focus，不重复创建（R1.2 / R1.3）。
+const SETTINGS_WINDOW_WIDTH = 920;
+const SETTINGS_WINDOW_HEIGHT = 700;
+const SETTINGS_WINDOW_MIN_WIDTH = 640;
+const SETTINGS_WINDOW_MIN_HEIGHT = 480;
+
+/** 设置窗口单例引用（关闭后置空，便于下次重建） */
+let settingsWindow = null;
+
+/**
+ * 设置窗口兜底提示页（前端产物缺失时保证外壳可独立启动、便于自测）。
+ * @returns {string} 内联 HTML
+ */
+function buildSettingsFallbackHtml() {
+  return `<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<title>MoeDesktopPet - 设置</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #1e2330;
+    font-family: "Microsoft YaHei", system-ui, sans-serif; color: #e6e9f0; }
+  .wrap { height: 100%; display: flex; flex-direction: column; align-items: center;
+    justify-content: center; text-align: center; padding: 24px; box-sizing: border-box; }
+  h1 { font-size: 18px; margin: 0 0 12px; }
+  code { background: rgba(255,255,255,0.1); padding: 2px 6px; border-radius: 4px; }
+  p { margin: 6px 0; font-size: 13px; line-height: 1.6; color: #b9c0cf; }
+</style>
+</head>
+<body>
+  <div class="wrap">
+    <h1>设置窗口已启动</h1>
+    <p>未找到设置页：<code>web/settings.html</code></p>
+    <p>请先由 web 前端任务产出页面后重试。</p>
+  </div>
+</body>
+</html>`;
+}
+
+/**
+ * 创建或聚焦设置窗口（单例）。
+ *
+ * 已存在 → `show()` + `focus()`（最小化时先恢复）；不存在 → 按契约属性创建。
+ * 失败只返回可读结果，绝不抛出未捕获异常（日志不含任何密钥）。
+ * @returns {{ok:boolean, error?:string}}
+ */
+function createOrFocusSettingsWindow() {
+  if (settingsWindow && !settingsWindow.isDestroyed()) {
+    try {
+      if (settingsWindow.isMinimized()) settingsWindow.restore();
+      settingsWindow.show();
+      settingsWindow.focus();
+    } catch (err) {
+      console.warn('[main] 聚焦设置窗口失败：', err && err.message);
+    }
+    return { ok: true };
+  }
+
+  try {
+    settingsWindow = new BrowserWindow({
+      width: SETTINGS_WINDOW_WIDTH,
+      height: SETTINGS_WINDOW_HEIGHT,
+      minWidth: SETTINGS_WINDOW_MIN_WIDTH,
+      minHeight: SETTINGS_WINDOW_MIN_HEIGHT,
+      title: 'MoeDesktopPet - 设置',
+      transparent: false,        // 普通窗口：不透明
+      frame: true,               // 系统标题栏，可拖动
+      resizable: true,           // 可改变尺寸
+      alwaysOnTop: false,        // 默认非置顶
+      skipTaskbar: false,        // 任务栏可见
+      center: true,              // 首次打开居中，避免落在屏幕角落
+      autoHideMenuBar: true,     // 隐藏默认菜单栏（保留系统标题栏，Alt 仍可唤出）
+      show: false,               // ready-to-show 后再显示，减少闪白
+      backgroundColor: '#1e2330',
+      webPreferences: {
+        preload: path.join(__dirname, 'preload.js'),
+        contextIsolation: true,
+        nodeIntegration: false
+      }
+    });
+
+    settingsWindow.loadFile(path.join(WEB_ROOT, 'settings.html')).catch((err) => {
+      console.error('[main] 加载 web/settings.html 失败：', err && err.message);
+      const win = settingsWindow;
+      if (win && !win.isDestroyed()) {
+        win.loadURL('data:text/html;charset=utf-8,' + encodeURIComponent(buildSettingsFallbackHtml()));
+      }
+    });
+
+    settingsWindow.once('ready-to-show', () => {
+      if (settingsWindow && !settingsWindow.isDestroyed()) {
+        settingsWindow.show();
+        settingsWindow.focus();
+      }
+    });
+
+    // 关闭设置窗口只销毁它自身：主桌宠窗口与后端番茄钟计时继续运行（R1.7 / R2.5）
+    settingsWindow.on('closed', () => {
+      settingsWindow = null;
+    });
+
+    return { ok: true };
+  } catch (err) {
+    console.error('[main] 创建设置窗口失败：', err && err.message);
+    settingsWindow = null;
+    return { ok: false, error: '创建设置窗口失败' };
+  }
+}
+
+/**
+ * 关闭设置窗口（不存在时幂等成功）；不影响主桌宠窗口与后端计时。
+ * @returns {{ok:boolean, error?:string}}
+ */
+function closeSettingsWindow() {
+  if (!settingsWindow || settingsWindow.isDestroyed()) return { ok: true };
+  try {
+    settingsWindow.close();
+    return { ok: true };
+  } catch (err) {
+    console.warn('[main] 关闭设置窗口失败：', err && err.message);
+    return { ok: false, error: '关闭设置窗口失败' };
+  }
+}
+
+/**
+ * 切换设置窗口（托盘左键使用）：已打开 → 关闭；未打开 → 单例创建并聚焦。
+ * 复用 createOrFocusSettingsWindow / closeSettingsWindow，不新增第二套窗口逻辑。
+ * @returns {{ok:boolean, error?:string}}
+ */
+function toggleSettingsWindow() {
+  if (settingsWindow && !settingsWindow.isDestroyed()) {
+    return closeSettingsWindow();
+  }
+  return createOrFocusSettingsWindow();
+}
+
+// ---------------------------------------------------------------------------
+// 聊天输入条窗口（契约 C-CHAT-WINDOW@1：独立、悬浮、单例、可关闭）
+// ---------------------------------------------------------------------------
+const CHAT_INPUT_WINDOW_WIDTH = 560;
+const CHAT_INPUT_WINDOW_HEIGHT = 104;
+const CHAT_INPUT_WINDOW_BOTTOM_MARGIN = 24;
+
+/** 聊天输入条窗口单例引用（关闭后置空，便于下次重建） */
+let chatInputWindow = null;
+
+/**
+ * 输入条兜底提示页（前端产物缺失时保证外壳可独立启动、便于自测）。
+ * @returns {string} 内联 HTML
+ */
+function buildChatInputFallbackHtml() {
+  return `<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<title>MoeDesktopPet · 聊天</title>
+<style>
+  html, body { margin: 0; height: 100%; background: transparent;
+    font-family: "Microsoft YaHei", system-ui, sans-serif; color: #e6e9f0; }
+  .wrap { height: 100%; display: flex; align-items: center; justify-content: center;
+    text-align: center; padding: 16px; box-sizing: border-box;
+    background: rgba(20, 22, 30, 0.94); border-radius: 12px; font-size: 13px; color: #b9c0cf; }
+</style>
+</head>
+<body>
+  <div class="wrap">未找到输入条页面：<code>web/chat-input.html</code>，请先产出前端。</div>
+</body>
+</html>`;
+}
+
+/**
+ * 创建或聚焦聊天输入条窗口（单例）。C-CHAT-WINDOW@1：
+ *   workArea 底部居中 560x104、无边框、透明、置顶、跳过任务栏、不可缩放、无系统阴影。
+ * 已存在 → restore/show/focus；不存在 → 按契约属性创建并加载 chat-input.html。
+ * 加载失败加载内联兜底页（不抛未捕获异常）。
+ * @returns {{ok:boolean, error?:string}}
+ */
+function openChatInputWindow() {
+  if (chatInputWindow && !chatInputWindow.isDestroyed()) {
+    try {
+      if (chatInputWindow.isMinimized()) chatInputWindow.restore();
+      chatInputWindow.show();
+      chatInputWindow.focus();
+    } catch (err) {
+      console.warn('[main] 聚焦聊天输入窗口失败：', err && err.message);
+    }
+    return { ok: true };
+  }
+
+  try {
+    const { x, y, width, height } = screen.getPrimaryDisplay().workArea;
+    const posX = Math.round(x + (width - CHAT_INPUT_WINDOW_WIDTH) / 2);
+    const posY = Math.round(y + height - CHAT_INPUT_WINDOW_HEIGHT - CHAT_INPUT_WINDOW_BOTTOM_MARGIN);
+
+    chatInputWindow = new BrowserWindow({
+      x: posX,
+      y: posY,
+      width: CHAT_INPUT_WINDOW_WIDTH,
+      height: CHAT_INPUT_WINDOW_HEIGHT,
+      frame: false,              // 无边框（无系统标题栏）
+      transparent: true,         // 透明背景，阴影/圆角由 CSS 绘制
+      backgroundColor: '#00000000',
+      resizable: false,          // 不可缩放
+      hasShadow: false,          // 关闭系统阴影（阴影由 CSS 画）
+      alwaysOnTop: true,         // 置顶
+      skipTaskbar: true,         // 不在任务栏显示
+      fullscreenable: false,
+      show: false,               // ready-to-show 后再显示，减少闪白
+      title: 'MoeDesktopPet · 聊天',
+      webPreferences: {
+        preload: path.join(__dirname, 'preload.js'),
+        contextIsolation: true,
+        nodeIntegration: false
+      }
+    });
+
+    // Windows 透明窗口下默认层级置顶不生效，显式指定更高层级（与主窗一致）。
+    chatInputWindow.setAlwaysOnTop(true, ALWAYS_ON_TOP_LEVEL);
+
+    chatInputWindow.loadFile(path.join(WEB_ROOT, 'chat-input.html')).catch((err) => {
+      console.error('[main] 加载 web/chat-input.html 失败：', err && err.message);
+      const win = chatInputWindow;
+      if (win && !win.isDestroyed()) {
+        win.loadURL('data:text/html;charset=utf-8,' + encodeURIComponent(buildChatInputFallbackHtml()));
+      }
+    });
+
+    chatInputWindow.once('ready-to-show', () => {
+      if (chatInputWindow && !chatInputWindow.isDestroyed()) {
+        chatInputWindow.show();
+        chatInputWindow.focus();
+      }
+    });
+
+    // 关闭（× / Esc / 系统关闭）只销毁自身：不影响桌宠、设置窗口与进行中的聊天。
+    chatInputWindow.on('closed', () => {
+      chatInputWindow = null;
+    });
+
+    return { ok: true };
+  } catch (err) {
+    console.error('[main] 创建聊天输入窗口失败：', err && err.message);
+    chatInputWindow = null;
+    return { ok: false, error: '创建聊天输入窗口失败' };
+  }
+}
+
+/**
+ * 关闭聊天输入条窗口（不存在时幂等成功）。
+ * @returns {{ok:boolean, error?:string}}
+ */
+function closeChatInputWindow() {
+  if (!chatInputWindow || chatInputWindow.isDestroyed()) return { ok: true };
+  try {
+    chatInputWindow.close();
+    return { ok: true };
+  } catch (err) {
+    console.warn('[main] 关闭聊天输入窗口失败：', err && err.message);
+    return { ok: false, error: '关闭聊天输入窗口失败' };
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 独立「文字样式」窗口（契约 C-TEXT-STYLE-WINDOW@2：单例、普通窗口、偏好设置形态）
+// ---------------------------------------------------------------------------
+// 720x600 逻辑像素（左侧 150px 导航 + 右侧内容）、不可缩放、含系统标题栏、非透明、
+// 非置顶、居中、单例；只承载气泡样式 / 关于页，不读取 LLM 配置 / Key。
+const TEXT_STYLE_WINDOW_WIDTH = 720;
+const TEXT_STYLE_WINDOW_HEIGHT = 600;
+
+/** 文字样式窗口单例引用（关闭后置空，便于下次重建） */
+let textStyleWindow = null;
+
+/**
+ * 文字样式窗兜底提示页（前端产物缺失时保证外壳可独立启动、便于自测）。
+ * @returns {string} 内联 HTML
+ */
+function buildTextStyleFallbackHtml() {
+  return `<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<title>MoeDesktopPet - 文字样式</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #1e2330;
+    font-family: "Microsoft YaHei", system-ui, sans-serif; color: #e6e9f0; }
+  .wrap { height: 100%; display: flex; flex-direction: column; align-items: center;
+    justify-content: center; text-align: center; padding: 24px; box-sizing: border-box; }
+  h1 { font-size: 18px; margin: 0 0 12px; }
+  code { background: rgba(255,255,255,0.1); padding: 2px 6px; border-radius: 4px; }
+  p { margin: 6px 0; font-size: 13px; line-height: 1.6; color: #b9c0cf; }
+</style>
+</head>
+<body>
+  <div class="wrap">
+    <h1>文字样式窗口已启动</h1>
+    <p>未找到页面：<code>web/text-style.html</code></p>
+    <p>请先由 web 前端任务产出页面后重试。</p>
+  </div>
+</body>
+</html>`;
+}
+
+/**
+ * 创建或聚焦文字样式窗口（单例）。
+ *
+ * 已存在 → restore/show/focus；不存在 → 按契约属性创建并加载 text-style.html。
+ * 加载失败加载内联兜底页（不抛未捕获异常）；关闭只销毁自身。
+ * @returns {{ok:boolean, error?:string}}
+ */
+function openTextStyleWindow() {
+  if (textStyleWindow && !textStyleWindow.isDestroyed()) {
+    try {
+      if (textStyleWindow.isMinimized()) textStyleWindow.restore();
+      textStyleWindow.show();
+      textStyleWindow.focus();
+    } catch (err) {
+      console.warn('[main] 聚焦文字样式窗口失败：', err && err.message);
+    }
+    return { ok: true };
+  }
+
+  try {
+    textStyleWindow = new BrowserWindow({
+      width: TEXT_STYLE_WINDOW_WIDTH,
+      height: TEXT_STYLE_WINDOW_HEIGHT,
+      frame: true,               // 普通窗口：有系统标题栏
+      transparent: false,        // 不透明
+      resizable: false,          // 不可缩放
+      alwaysOnTop: false,        // 默认非置顶
+      skipTaskbar: false,        // 任务栏可见
+      center: true,              // 屏幕居中
+      autoHideMenuBar: true,     // 隐藏默认菜单栏（保留系统标题栏）
+      show: false,               // ready-to-show 后再显示，减少闪白
+      title: 'MoeDesktopPet - 文字样式',
+      backgroundColor: '#1e2330',
+      webPreferences: {
+        preload: path.join(__dirname, 'preload.js'),
+        contextIsolation: true,
+        nodeIntegration: false
+      }
+    });
+
+    textStyleWindow.loadFile(path.join(WEB_ROOT, 'text-style.html')).catch((err) => {
+      console.error('[main] 加载 web/text-style.html 失败：', err && err.message);
+      const win = textStyleWindow;
+      if (win && !win.isDestroyed()) {
+        win.loadURL('data:text/html;charset=utf-8,' + encodeURIComponent(buildTextStyleFallbackHtml()));
+      }
+    });
+
+    textStyleWindow.once('ready-to-show', () => {
+      if (textStyleWindow && !textStyleWindow.isDestroyed()) {
+        textStyleWindow.show();
+        textStyleWindow.focus();
+      }
+    });
+
+    // 关闭文字样式窗只销毁自身：不影响设置窗、主窗与输入条。
+    textStyleWindow.on('closed', () => {
+      textStyleWindow = null;
+    });
+
+    return { ok: true };
+  } catch (err) {
+    console.error('[main] 创建文字样式窗口失败：', err && err.message);
+    textStyleWindow = null;
+    return { ok: false, error: '创建文字样式窗口失败' };
+  }
+}
+
+/**
+ * 关闭文字样式窗口（不存在时幂等成功）。
+ * @returns {{ok:boolean, error?:string}}
+ */
+function closeTextStyleWindow() {
+  if (!textStyleWindow || textStyleWindow.isDestroyed()) return { ok: true };
+  try {
+    textStyleWindow.close();
+    return { ok: true };
+  } catch (err) {
+    console.warn('[main] 关闭文字样式窗口失败：', err && err.message);
+    return { ok: false, error: '关闭文字样式窗口失败' };
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 聊天总线（契约 C-CHAT-BUS@1：输入条 → 主窗口 → 后端 → 输入条/设置页）
+// ---------------------------------------------------------------------------
+// 事件通道名固定，跨壳一致：pet-chat-input / pet-chat-result / pet-chat-log。
+// Key 只在后端（LLM 请求）使用；本层只转发文本与脱敏后的结果，不落盘、不打印正文。
+const CHAT_INPUT_CHANNEL = 'pet:chat-input';
+const CHAT_RESULT_CHANNEL = 'pet:chat-result';
+const CHAT_LOG_CHANNEL = 'pet:chat-log';
+const CHAT_INPUT_MAX_CHARS = 4000;   // 入参文本长度上限（Unicode 码点）
+const CHAT_LOG_MAX_MESSAGES = 50;    // 转发到设置页的历史最大条数
+const CHAT_LOG_MAX_CONTENT_CHARS = 8000;
+
+/**
+ * 生成后端缺省 requestId（前端未提供时）。
+ * @returns {string}
+ */
+function generateChatRequestId() {
+  return `req-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+/**
+ * 输入条 → 主窗口：校验文本并转发 `pet-chat-input`（IPC `pet:send-chat-input` 实现）。
+ *
+ * 校验：trim 后为空或超过 4000 个码点 → `{ ok:false, error }`；主窗口不存在 → `{ ok:false, error:'桌宠未就绪' }`。
+ * 成功 → `{ ok:true, requestId }`（requestId 透传前端值，缺省由后端生成）。
+ * @param {*} text
+ * @param {string} [requestId]
+ * @returns {{ok:boolean, requestId?:string, error?:string}}
+ */
+function sendChatInput(text, requestId) {
+  const raw = typeof text === 'string' ? text : '';
+  const trimmed = raw.trim();
+  if (!trimmed) return { ok: false, error: '消息为空' };
+  if (Array.from(trimmed).length > CHAT_INPUT_MAX_CHARS) return { ok: false, error: '消息过长' };
+  if (!mainWindow || mainWindow.isDestroyed()) return { ok: false, error: '桌宠未就绪' };
+  const contents = mainWindow.webContents;
+  if (!contents || contents.isDestroyed()) return { ok: false, error: '桌宠未就绪' };
+  const rid = typeof requestId === 'string' && requestId ? requestId : generateChatRequestId();
+  try {
+    contents.send(CHAT_INPUT_CHANNEL, { requestId: rid, text: trimmed });
+    return { ok: true, requestId: rid };
+  } catch (err) {
+    console.warn('[main] 转发聊天输入失败：', err && err.message);
+    return { ok: false, error: '桌宠未就绪' };
+  }
+}
+
+/**
+ * 主窗口 → 输入条：转发聊天结果 `pet-chat-result`（IPC `pet:report-chat-result` 实现）。
+ * 输入条窗口不存在时静默（不抛错）。
+ * @param {*} payload { requestId, ok, content?, error? }
+ */
+function reportChatResult(payload) {
+  if (!chatInputWindow || chatInputWindow.isDestroyed()) return;
+  const contents = chatInputWindow.webContents;
+  if (!contents || contents.isDestroyed()) return;
+  const body = payload && typeof payload === 'object' ? payload : {};
+  try {
+    contents.send(CHAT_RESULT_CHANNEL, body);
+  } catch (err) {
+    console.warn('[main] 转发聊天结果失败：', err && err.message);
+  }
+}
+
+/**
+ * 主窗口 → 设置页：转发聊天历史 `pet-chat-log`（IPC `pet:report-chat-log` 实现）。
+ * 过滤非法 role / content，最多 50 条、每条 content ≤8000 码点；设置窗口不存在时静默。
+ * @param {*} messages
+ */
+function reportChatLog(messages) {
+  if (!settingsWindow || settingsWindow.isDestroyed()) return;
+  const contents = settingsWindow.webContents;
+  if (!contents || contents.isDestroyed()) return;
+  const list = Array.isArray(messages) ? messages : [];
+  const filtered = [];
+  for (const m of list) {
+    if (filtered.length >= CHAT_LOG_MAX_MESSAGES) break;
+    if (!m || typeof m !== 'object') continue;
+    const role = m.role === 'user' || m.role === 'assistant' ? m.role : null;
+    if (!role || typeof m.content !== 'string') continue;
+    filtered.push({ role, content: truncateByCodePoints(m.content, CHAT_LOG_MAX_CONTENT_CHARS) });
+  }
+  try {
+    contents.send(CHAT_LOG_CHANNEL, { messages: filtered });
+  } catch (err) {
+    console.warn('[main] 转发聊天历史失败：', err && err.message);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 窗口命令总线 + PetState 缓存（契约 C-WINDOW-BUS@1）
+// ---------------------------------------------------------------------------
+/** 设置窗口 → 主窗口 的命令通道（主进程中转） */
+const SETTINGS_CMD_CHANNEL = 'pet:settings-cmd';
+/** 主窗口状态快照 → 设置窗口 的推送通道 */
+const PET_STATE_CHANGED_CHANNEL = 'pet:state-changed';
+
+/** 最近一次由主窗口上报的 PetState 快照（未上报过为 null） */
+let petStateCache = null;
+
+/**
+ * 把设置窗口发来的命令中转发给主桌宠窗口（异步 fire-and-forget）。
+ *
+ * 最终结果由主窗口随后上报的 PetState 快照体现；主窗口不存在 / 已销毁时丢弃命令
+ * （设置窗口据 `ready=false` 禁用控制）。
+ * @param {string} type 命令类型（见 C-WINDOW-BUS@1 命令枚举）
+ * @param {*} payload 命令载荷
+ */
+function forwardSettingsCommand(type, payload) {
+  const commandType = typeof type === 'string' ? type.trim() : '';
+  if (!commandType) return;
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  const contents = mainWindow.webContents;
+  if (!contents || contents.isDestroyed()) return;
+  const body = payload && typeof payload === 'object' ? payload : {};
+  contents.send(SETTINGS_CMD_CHANNEL, { type: commandType, payload: body });
+}
+
+/**
+ * 缓存主窗口上报的 PetState 并转发给设置窗口。
+ * @param {*} state PetState（根对象；非对象忽略）
+ * @returns {boolean} 是否接受该快照
+ */
+function publishPetState(state) {
+  if (!state || typeof state !== 'object' || Array.isArray(state)) return false;
+  petStateCache = state;
+  if (settingsWindow && !settingsWindow.isDestroyed()) {
+    const contents = settingsWindow.webContents;
+    if (contents && !contents.isDestroyed()) contents.send(PET_STATE_CHANGED_CHANNEL, state);
+  }
+  return true;
+}
+
+// ---------------------------------------------------------------------------
+// 番茄钟计时引擎（契约 C-POMODORO@1 / C-POMODORO-NOTIFY@1）
+// ---------------------------------------------------------------------------
+// 权威性：计时状态只由主进程持有，跨设置窗口开合存活（R2.5）；
+// 单实例：全局唯一引擎 + 单一定时器；重复 start / pause 幂等（R2.6）；
+// 墙钟推进：每 250ms 唤醒，按「墙钟差」累计整秒才扣减，避免 1s 定时器漂移。
+const POMODORO_TICK_POLL_MS = 250;
+/** 番茄钟状态变化事件名（每 tick / 每次命令 / 阶段切换后推送） */
+const POMODORO_EVENT_CHANGED = 'pet:pomodoro-changed';
+/** 番茄钟阶段完成事件名（倒计时归零时推送） */
+const POMODORO_EVENT_COMPLETE = 'pet:pomodoro-complete';
+
+/** 引擎运行态（仅主进程内存；重启回到 idle，不落盘） */
+let pomodoroState = null;
+/** 单一定时器句柄 */
+let pomodoroTimer = null;
+
+/**
+ * 创建番茄钟运行态（非法时长回退默认）。
+ * @param {number} workMinutes
+ * @param {number} breakMinutes
+ * @returns {{phase:string,running:boolean,remainingSec:number,workMinutes:number,breakMinutes:number,lastTick:number}}
+ */
+function createPomodoroState(workMinutes, breakMinutes) {
+  const work = isIntegerInRange(workMinutes, 1, 180) ? workMinutes : DEFAULT_WORK_MINUTES;
+  const brk = isIntegerInRange(breakMinutes, 1, 60) ? breakMinutes : DEFAULT_BREAK_MINUTES;
+  return {
+    phase: 'idle',
+    running: false,
+    remainingSec: work * 60,
+    workMinutes: work,
+    breakMinutes: brk,
+    lastTick: Date.now() // 墙钟基准（暂停期间也推进，恢复时不会误扣）
+  };
+}
+
+/**
+ * 当前运行态快照（只读拷贝，不含内部 lastTick）。
+ * @returns {{phase:string,running:boolean,remainingSec:number,workMinutes:number,breakMinutes:number}}
+ */
+function pomodoroSnapshot() {
+  if (!pomodoroState) {
+    return {
+      phase: 'idle',
+      running: false,
+      remainingSec: DEFAULT_WORK_MINUTES * 60,
+      workMinutes: DEFAULT_WORK_MINUTES,
+      breakMinutes: DEFAULT_BREAK_MINUTES
+    };
+  }
+  return {
+    phase: pomodoroState.phase,
+    running: pomodoroState.running,
+    remainingSec: pomodoroState.remainingSec,
+    workMinutes: pomodoroState.workMinutes,
+    breakMinutes: pomodoroState.breakMinutes
+  };
+}
+
+/**
+ * 向全部窗口广播事件（无窗口 / 已销毁时静默忽略）。
+ * @param {string} channel
+ * @param {*} payload
+ */
+function broadcastToWindows(channel, payload) {
+  for (const win of BrowserWindow.getAllWindows()) {
+    if (!win || win.isDestroyed()) continue;
+    const contents = win.webContents;
+    if (contents && !contents.isDestroyed()) contents.send(channel, payload);
+  }
+}
+
+/**
+ * 到点系统通知（窗口关闭时仍生效）；权限被拒 / 不可用时仅记录并降级（R4.3）。
+ * @param {string} finishedPhase 'work' | 'break'
+ */
+function showPomodoroNotification(finishedPhase) {
+  try {
+    if (!Notification.isSupported()) {
+      console.warn('[main] 当前系统不支持通知（已降级，不影响计时）');
+      return;
+    }
+    const body = finishedPhase === 'work'
+      ? `专注完成，休息一下吧（${pomodoroSnapshot().breakMinutes} 分钟）`
+      : '休息结束，开始下一轮专注吧';
+    new Notification({ title: '番茄钟', body }).show();
+  } catch (err) {
+    console.warn('[main] 番茄钟通知发送失败（已降级）：', err && err.message);
+  }
+}
+
+/**
+ * 定时器推进：按墙钟差累计整秒扣减；归零时切阶段（不自动开始下一阶段，Q2）、
+ * 推送 `pomodoro-complete` + 系统通知，随后推送 `pomodoro-changed`。
+ */
+function pomodoroTick() {
+  if (!pomodoroState) return;
+
+  const now = Date.now();
+  const elapsedSec = Math.floor((now - pomodoroState.lastTick) / 1000);
+  if (elapsedSec <= 0) return;
+  pomodoroState.lastTick += elapsedSec * 1000;
+
+  // 暂停 / idle：只推进墙钟基准，不扣减、不发事件
+  if (!pomodoroState.running) return;
+
+  let complete = null;
+  if (pomodoroState.remainingSec > elapsedSec) {
+    pomodoroState.remainingSec -= elapsedSec;
+  } else {
+    const finishedPhase = pomodoroState.phase;
+    const nextPhase = finishedPhase === 'work' ? 'break' : 'work';
+    const remainingSec = nextPhase === 'break'
+      ? pomodoroState.breakMinutes * 60
+      : pomodoroState.workMinutes * 60;
+    pomodoroState.phase = nextPhase;
+    pomodoroState.remainingSec = remainingSec;
+    pomodoroState.running = false;
+    complete = { finishedPhase, nextPhase, remainingSec };
+  }
+
+  const snapshot = pomodoroSnapshot();
+  if (complete) {
+    // 先推完成事件（前端据此播提醒音），再弹系统通知，最后同步状态
+    broadcastToWindows(POMODORO_EVENT_COMPLETE, complete);
+    showPomodoroNotification(complete.finishedPhase);
+  }
+  broadcastToWindows(POMODORO_EVENT_CHANGED, snapshot);
+}
+
+/** 启动后端 tick（应用启动时调用一次；生命周期独立于任何窗口） */
+function startPomodoroTicker() {
+  if (pomodoroTimer) return;
+  pomodoroTimer = setInterval(pomodoroTick, POMODORO_TICK_POLL_MS);
+}
+
+/** 初始化番茄钟引擎（时长取自 config.json.pomodoro） */
+function initPomodoroEngine() {
+  const config = readPomodoroSection();
+  pomodoroState = createPomodoroState(config.workMinutes, config.breakMinutes);
+  pomodoroState.lastTick = Date.now();
+  startPomodoroTicker();
+}
+
+/**
+ * 开始 / 继续倒计时；返回新状态（idle → work；暂停 → 继续；运行中幂等）。
+ * @returns {object} PomodoroState
+ */
+function pomodoroStart() {
+  if (pomodoroState) {
+    if (pomodoroState.phase === 'idle') {
+      pomodoroState.phase = 'work';
+      pomodoroState.remainingSec = pomodoroState.workMinutes * 60;
+      pomodoroState.running = true;
+    } else if (pomodoroState.remainingSec <= 0) {
+      // 防御：阶段剩余为 0 时按该阶段初始时长重新开始
+      pomodoroState.remainingSec = pomodoroState.phase === 'break'
+        ? pomodoroState.breakMinutes * 60
+        : pomodoroState.workMinutes * 60;
+      pomodoroState.running = true;
+    } else {
+      pomodoroState.running = true;
+    }
+    // 命令即基准点：避免最后一次 tick 的残余时间被立即计入
+    pomodoroState.lastTick = Date.now();
+  }
+  const snapshot = pomodoroSnapshot();
+  broadcastToWindows(POMODORO_EVENT_CHANGED, snapshot);
+  return snapshot;
+}
+
+/**
+ * 暂停倒计时（其它状态幂等）；返回新状态。
+ * @returns {object} PomodoroState
+ */
+function pomodoroPause() {
+  if (pomodoroState) {
+    pomodoroState.running = false;
+    pomodoroState.lastTick = Date.now(); // 重置基准，避免暂停时长被计入
+  }
+  const snapshot = pomodoroSnapshot();
+  broadcastToWindows(POMODORO_EVENT_CHANGED, snapshot);
+  return snapshot;
+}
+
+/**
+ * 重置：回到 `idle`，停止计时，剩余时间回到工作时长；返回新状态。
+ * @returns {object} PomodoroState
+ */
+function pomodoroReset() {
+  if (pomodoroState) {
+    pomodoroState.phase = 'idle';
+    pomodoroState.running = false;
+    pomodoroState.remainingSec = pomodoroState.workMinutes * 60;
+    pomodoroState.lastTick = Date.now();
+  }
+  const snapshot = pomodoroSnapshot();
+  broadcastToWindows(POMODORO_EVENT_CHANGED, snapshot);
+  return snapshot;
+}
+
+/**
+ * 校验并持久化番茄钟时长（R2.1 / C-POMODORO@1）。
+ *
+ * 校验：work ∈ [1,180]、break ∈ [1,60] 的整数，越界直接拒绝（返回 false，不改变运行态）。
+ * 保存成功后更新引擎；若当前为 idle（或剩余为 0），同步刷新剩余秒数为工作时长。
+ * @param {*} cfg `{ workMinutes, breakMinutes }`
+ * @returns {boolean} 是否保存成功
+ */
+function applyPomodoroConfig(cfg) {
+  const input = cfg && typeof cfg === 'object' ? cfg : {};
+  const workMinutes = Number(input.workMinutes);
+  const breakMinutes = Number(input.breakMinutes);
+  if (!isIntegerInRange(workMinutes, 1, 180) || !isIntegerInRange(breakMinutes, 1, 60)) {
+    return false;
+  }
+  if (!writePomodoroSection(workMinutes, breakMinutes)) return false;
+
+  if (pomodoroState) {
+    pomodoroState.workMinutes = workMinutes;
+    pomodoroState.breakMinutes = breakMinutes;
+    if (pomodoroState.phase === 'idle' || pomodoroState.remainingSec <= 0) {
+      pomodoroState.phase = 'idle';
+      pomodoroState.running = false;
+      pomodoroState.remainingSec = workMinutes * 60;
+    }
+    broadcastToWindows(POMODORO_EVENT_CHANGED, pomodoroSnapshot());
+  }
+  return true;
+}
+
+// ---------------------------------------------------------------------------
+// 大模型（OpenAI 兼容）配置与聊天代理（契约 C-LLM@1）
+// ---------------------------------------------------------------------------
+// 安全约束（R3.2 / R3.3 / R3.5 / R3.6 / R3.7）：
+//   * apiKey 只持久化在 config.json.llm；对外只返回掩码，绝不返回明文；
+//   * 仅主进程发起网络请求（渲染层不直连，规避 CORS，key 不进渲染网络层）；
+//   * 日志 / 错误文本一律不含 key 或 Authorization。
+const LLM_REQUEST_TIMEOUT_MS = 60000;
+const LLM_ERROR_DETAIL_MAX_CHARS = 200;
+
+/**
+ * 掩码规则（C-LLM@1）：长度 > 8 → `前4 + "****" + 后4`；
+ * 非空但 ≤ 8 → `"****"`；空 → `""`。按字符（码点）计长，避免截断代理对。
+ * @param {*} apiKey
+ * @returns {string}
+ */
+function maskApiKey(apiKey) {
+  const chars = Array.from(typeof apiKey === 'string' ? apiKey : '');
+  if (chars.length === 0) return '';
+  if (chars.length <= 8) return '****';
+  return `${chars.slice(0, 4).join('')}****${chars.slice(-4).join('')}`;
+}
+
+/**
+ * 是否为合法的 `http(s)://` 绝对 URL（非空且带主机部分）。
+ * @param {*} raw
+ * @returns {boolean}
+ */
+function isHttpUrl(raw) {
+  if (typeof raw !== 'string') return false;
+  const trimmed = raw.trim();
+  const lower = trimmed.toLowerCase();
+  if (lower.startsWith('https://')) return trimmed.length > 'https://'.length;
+  if (lower.startsWith('http://')) return trimmed.length > 'http://'.length;
+  return false;
+}
+
+/**
+ * 拼接 OpenAI 兼容聊天端点：`{baseUrl}/chat/completions`（去掉 baseUrl 尾部斜杠）。
+ * @param {*} baseUrl
+ * @returns {string}
+ */
+function buildChatEndpoint(baseUrl) {
+  const raw = typeof baseUrl === 'string' ? baseUrl : '';
+  return `${raw.trim().replace(/\/+$/, '')}/chat/completions`;
+}
+
+/**
+ * 按字符数截断文本（避免超长响应撑爆 UI）。
+ * @param {*} text
+ * @param {number} maxChars
+ * @returns {string}
+ */
+function truncateChars(text, maxChars) {
+  const chars = Array.from(typeof text === 'string' ? text : String(text == null ? '' : text));
+  if (chars.length <= maxChars) return chars.join('');
+  return `${chars.slice(0, maxChars).join('')}…`;
+}
+
+/**
+ * 错误正文脱敏：剔除可能出现的密钥与授权头字样，压缩空白并截断（R3.6）。
+ * @param {*} raw 原始错误 / 响应正文
+ * @param {string} apiKey 当前 key（用于按字面量替换）
+ * @returns {string} 可安全展示给前端的文本
+ */
+function sanitizeErrorDetail(raw, apiKey) {
+  let text = typeof raw === 'string' ? raw : String(raw == null ? '' : raw);
+  const key = typeof apiKey === 'string' ? apiKey : '';
+  if (key) text = text.split(key).join('***');
+  text = text.split('Authorization').join('***').split('Bearer').join('***');
+  const compact = text.split(/\s+/).filter(Boolean).join(' ');
+  return truncateChars(compact, LLM_ERROR_DETAIL_MAX_CHARS);
+}
+
+/**
+ * 读取 LLM 配置视图（**永不返回明文 key**，R3.3）。
+ * @returns {{baseUrl:string, model:string, hasKey:boolean, apiKeyMasked:string}}
+ */
+function getLlmConfigView() {
+  const config = readLlmSection();
+  return {
+    baseUrl: config.baseUrl,
+    model: config.model,
+    hasKey: config.apiKey.length > 0,
+    apiKeyMasked: maskApiKey(config.apiKey)
+  };
+}
+
+/**
+ * 局部更新并持久化 LLM 配置（C-LLM@1）。
+ *
+ * 语义：`apiKey` 省略 = 保持原值；`apiKey === ""` = 清除；非空 = 更新。
+ * `baseUrl` 非空时须为 `http(s)://`，否则返回 false 且不落盘。
+ * 安全：不打印 patch（可能含 key）。
+ * @param {*} patch `{ baseUrl?, apiKey?, model? }`
+ * @returns {boolean} 是否保存成功
+ */
+function applyLlmConfig(patch) {
+  const input = patch && typeof patch === 'object' ? patch : {};
+  const config = readLlmSection();
+
+  if (typeof input.baseUrl === 'string') {
+    const trimmed = input.baseUrl.trim();
+    if (trimmed && !isHttpUrl(trimmed)) return false; // 非法 Base URL：拒绝保存
+    config.baseUrl = trimmed;
+  }
+  // key 原样保存（不 trim，避免篡改用户输入）；'' 表示清除
+  if (typeof input.apiKey === 'string') config.apiKey = input.apiKey;
+  if (typeof input.model === 'string') config.model = input.model.trim();
+
+  return writeLlmSection(config);
+}
+
+/**
+ * 发起 OpenAI 兼容对话（`stream=false`，仅主进程外发，R3.5）。
+ *
+ * 未配置（baseUrl / model / apiKey 任一为空）→ 直接返回，不发起网络请求（R3.7）。
+ * 超时 60s；错误信息脱敏截断；日志不打印 messages / key（R3.6）。
+ * @param {*} messages `Array<{role:'system'|'user'|'assistant', content:string}>`
+ * @returns {Promise<{ok:boolean, content?:string, error?:string}>}
+ */
+async function handleLlmChat(messages) {
+  const config = readLlmSection();
+  if (!config.baseUrl.trim() || !config.model.trim() || !config.apiKey) {
+    return { ok: false, error: '未配置大模型' };
+  }
+
+  const list = Array.isArray(messages) ? messages : [];
+  const safeMessages = list
+    .filter((m) => m && typeof m === 'object' && typeof m.content === 'string' && m.content.length > 0)
+    .map((m) => ({
+      role: m.role === 'system' || m.role === 'assistant' ? m.role : 'user',
+      content: m.content
+    }));
+  if (safeMessages.length === 0) return { ok: false, error: '消息为空' };
+
+  if (typeof fetch !== 'function') {
+    return { ok: false, error: '请求失败：当前运行时不支持网络请求' };
+  }
+
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), LLM_REQUEST_TIMEOUT_MS);
+  try {
+    const response = await fetch(buildChatEndpoint(config.baseUrl), {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${config.apiKey}`
+      },
+      body: JSON.stringify({ model: config.model, messages: safeMessages, stream: false }),
+      signal: controller.signal
+    });
+
+    let text = '';
+    try {
+      text = await response.text();
+    } catch (_err) {
+      return { ok: false, error: '请求失败：读取响应失败' };
+    }
+
+    if (!response.ok) {
+      const detail = sanitizeErrorDetail(text, config.apiKey);
+      return {
+        ok: false,
+        error: detail ? `HTTP ${response.status}：${detail}` : `HTTP ${response.status}`
+      };
+    }
+
+    let parsed = null;
+    try {
+      parsed = JSON.parse(text);
+    } catch (_err) {
+      return { ok: false, error: '响应解析失败：非 JSON' };
+    }
+    const choice = parsed && Array.isArray(parsed.choices) ? parsed.choices[0] : null;
+    const content = choice && choice.message && typeof choice.message.content === 'string'
+      ? choice.message.content
+      : '';
+    if (!content) return { ok: false, error: '模型返回空内容' };
+    return { ok: true, content };
+  } catch (err) {
+    if (err && err.name === 'AbortError') {
+      return { ok: false, error: '请求失败：超时（60 秒）' };
+    }
+    const reason = sanitizeErrorDetail(err && err.message, config.apiKey);
+    return { ok: false, error: `请求失败：${reason || '网络异常'}` };
+  } finally {
+    clearTimeout(timeoutId);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 大模型列模型（契约 C-LLM@2.2 / C-LLM@2.4）
+// ---------------------------------------------------------------------------
+// 仅主进程发起 GET `{baseUrl}/models`；Key 只从 config.llm.apiKey 读取并置于
+// `Authorization: Bearer <key>` 头，绝不返回给渲染层，也不写入日志。
+// 错误文本统一经 sanitizeErrorDetail 脱敏（剔除 key 字面量 / Authorization / Bearer）并截断。
+const LLM_MODELS_REQUEST_TIMEOUT_MS = 30000;
+
+/**
+ * 解析 OpenAI 兼容 `/models` 响应体为模型 id 列表（C-LLM@2.4）。
+ *
+ * 规则：优先 `data[]`，否则回退 `models[]`；元素为字符串直接取，为对象取字符串 `id`；
+ * 非字符串 / 空串元素忽略（保持原始顺序，不在此处去重，去重由 bridge 门面负责）。
+ * @param {*} parsed JSON.parse 的结果
+ * @returns {string[]|null} 模型 id 数组；`data` 与 `models` 均不存在或 JSON 非对象 → null（响应缺少模型列表）
+ */
+function parseModelsFromResponse(parsed) {
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+  let list = null;
+  if (Array.isArray(parsed.data)) list = parsed.data;
+  else if (Array.isArray(parsed.models)) list = parsed.models;
+  if (!list) return null;
+
+  const out = [];
+  for (const item of list) {
+    if (typeof item === 'string') {
+      if (item) out.push(item);
+    } else if (item && typeof item === 'object' && typeof item.id === 'string' && item.id) {
+      out.push(item.id);
+    }
+  }
+  return out;
+}
+
+/**
+ * 拼接模型列表端点：`{baseUrl 去尾部斜杠}/models`（C-LLM@2.4）。
+ * @param {*} baseUrl
+ * @returns {string}
+ */
+function buildModelsEndpoint(baseUrl) {
+  const raw = typeof baseUrl === 'string' ? baseUrl : '';
+  return `${raw.trim().replace(/\/+$/, '')}/models`;
+}
+
+/**
+ * 获取 OpenAI 兼容模型列表（IPC `pet:list-llm-models` 的实现，C-LLM@2.4）。
+ *
+ * 语义：
+ *   - baseUrl：入参（去空白后非空）优先，否则回退 config.llm.baseUrl；两者皆空 → 未配置 Base URL；
+ *     非空但非 `http(s)://` → 对应错误；
+ *   - Key 为空 → 不发起请求，提示先填写并保存；
+ *   - GET `{baseUrl}/models`，`Authorization: Bearer <key>`，`Accept: application/json`，超时 30s；
+ *   - 成功解析 `data[]` / `models[]`；空列表 → `{ ok:true, models:[] }`；
+ *   - HTTP / 网络 / 解析错误 → 脱敏文本（不含 Key / Authorization），日志不含密钥。
+ * @param {*} baseUrl 可选覆盖（用户刚修改但尚未保存的 Base URL）
+ * @returns {Promise<{ok:true, models:string[]}|{ok:false, error:string}>}
+ */
+async function handleListLlmModels(baseUrl) {
+  const config = readLlmSection();
+  const override = typeof baseUrl === 'string' ? baseUrl.trim() : '';
+  const effectiveBase = override || config.baseUrl.trim();
+
+  if (!effectiveBase) {
+    return { ok: false, error: '未配置 Base URL' };
+  }
+  if (!isHttpUrl(effectiveBase)) {
+    return { ok: false, error: 'Base URL 需以 http:// 或 https:// 开头' };
+  }
+  if (!config.apiKey) {
+    return { ok: false, error: '未配置 API Key，请先填写并保存' };
+  }
+  if (typeof fetch !== 'function') {
+    return { ok: false, error: '请求失败：当前运行时不支持网络请求' };
+  }
+
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), LLM_MODELS_REQUEST_TIMEOUT_MS);
+  try {
+    const response = await fetch(buildModelsEndpoint(effectiveBase), {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${config.apiKey}`,
+        Accept: 'application/json'
+      },
+      signal: controller.signal
+    });
+
+    let text = '';
+    try {
+      text = await response.text();
+    } catch (_err) {
+      return { ok: false, error: '请求失败：读取响应失败' };
+    }
+
+    if (!response.ok) {
+      const detail = sanitizeErrorDetail(text, config.apiKey);
+      return {
+        ok: false,
+        error: detail ? `HTTP ${response.status}：${detail}` : `HTTP ${response.status}`
+      };
+    }
+
+    let parsed;
+    try {
+      parsed = JSON.parse(text);
+    } catch (_err) {
+      return { ok: false, error: '响应解析失败：非 JSON' };
+    }
+
+    const models = parseModelsFromResponse(parsed);
+    if (models === null) return { ok: false, error: '响应缺少模型列表' };
+    return { ok: true, models };
+  } catch (err) {
+    if (err && err.name === 'AbortError') {
+      return { ok: false, error: '请求失败：超时（30 秒）' };
+    }
+    const reason = sanitizeErrorDetail(err && err.message, config.apiKey);
+    return { ok: false, error: `请求失败：${reason || '网络异常'}` };
+  } finally {
+    clearTimeout(timeoutId);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -469,6 +3041,9 @@ function registerIpc() {
 
   // 导入模型：弹出文件选择器 → 复制模型目录 → 登记清单 → 返回 { ok, model }
   ipcMain.handle('pet:import-model', (event) => handleImportModel(event));
+
+  // 删除模型：删除白名单内的模型目录并从清单移除；返回布尔（幂等，不存在 / 不允许 / 失败均为 false）
+  ipcMain.handle('pet:delete-model', (event, idOrPath) => handleDeleteModel(event, idOrPath));
 
   // 读取模型清单：返回 { ok, models }
   ipcMain.handle('pet:get-model-list', () => {
@@ -553,6 +3128,98 @@ function registerIpc() {
   ipcMain.handle('pet:scan-model-resources', (_event, modelUrlOrPath) =>
     handleScanModelResources(modelUrlOrPath)
   );
+
+  // —— 独立设置窗口（C-SETTINGS-WINDOW-SHELL@1）——
+  // 不存在则创建、存在则 show()+focus()（单例）；返回结构化结果供 preload 抹平为布尔值
+  ipcMain.handle('pet:open-settings', () => createOrFocusSettingsWindow());
+  ipcMain.handle('pet:close-settings', () => closeSettingsWindow());
+
+  // —— 窗口命令总线（C-WINDOW-BUS@1）——
+  // 设置窗口 → 主窗口：主进程中转（fire-and-forget，结果由 PetState 快照体现）
+  ipcMain.handle('pet:settings-command', (_event, message) => {
+    const msg = message && typeof message === 'object' ? message : {};
+    forwardSettingsCommand(msg.type, msg.payload);
+    return { ok: true };
+  });
+  // 主窗口 → 后端：缓存 PetState 并推送给设置窗口
+  ipcMain.on('pet:report-state', (_event, state) => {
+    publishPetState(state);
+  });
+  // 设置窗口读取快照（未上报过 → null）
+  ipcMain.handle('pet:get-state', () =>
+    petStateCache && typeof petStateCache === 'object' ? petStateCache : null
+  );
+
+  // —— 番茄钟（C-POMODORO@1 / C-POMODORO-NOTIFY@1）——
+  ipcMain.handle('pet:get-pomodoro-state', () => pomodoroSnapshot());
+  ipcMain.handle('pet:get-pomodoro-config', () => readPomodoroSection());
+  ipcMain.handle('pet:set-pomodoro-config', (_event, cfg) => applyPomodoroConfig(cfg));
+  ipcMain.handle('pet:pomodoro-start', () => pomodoroStart());
+  ipcMain.handle('pet:pomodoro-pause', () => pomodoroPause());
+  ipcMain.handle('pet:pomodoro-reset', () => pomodoroReset());
+
+  // —— 大模型（C-LLM@1；密钥只在主进程内使用，对外仅掩码）——
+  ipcMain.handle('pet:get-llm-config', () => getLlmConfigView());
+  ipcMain.handle('pet:set-llm-config', (_event, patch) => applyLlmConfig(patch));
+  ipcMain.handle('pet:llm-chat', (_event, messages) => handleLlmChat(messages));
+
+  // —— 大模型列模型（C-LLM@2.2）：Key 只在主进程使用，返回/日志不含密钥 ——
+  ipcMain.handle('pet:list-llm-models', (_event, baseUrl) => handleListLlmModels(baseUrl));
+
+  // —— 主题（C-THEME@1.2）：读取缺失/非法回退 dark；写入仅白名单且 RMW 保留其它键 ——
+  ipcMain.handle('pet:get-theme', () => readTheme());
+  ipcMain.handle('pet:set-theme', (_event, theme) => applyTheme(theme));
+
+  // —— 角色设定 / 气泡样式（C-CHAT-PREFS@2）：读取永远归一化，写入严格 RMW ——
+  ipcMain.handle('pet:get-chat-prefs', () => getChatPrefsView());
+  ipcMain.handle('pet:set-chat-prefs', (_event, patch) => applyChatPrefs(patch));
+
+  // —— UI 偏好（C-UI-PREFS@2 + showSettingsFab）：读取永远归一化，写入非法 → false（严格 RMW）——
+  ipcMain.handle('pet:get-ui-prefs', () => getUiPrefsView());
+  ipcMain.handle('pet:set-ui-prefs', (_event, patch) => applyUiPrefs(patch));
+
+  // —— AI 记忆（C-MEMORY@1）：userData/memory.json 原子写；损坏文件拒绝写 ——
+  ipcMain.handle('pet:get-memory-state', () => getMemoryStateView());
+  ipcMain.handle('pet:set-memory-settings', (_event, patch) => setMemorySettings(patch));
+  ipcMain.handle('pet:append-memory-items', (_event, items) => appendMemoryItems(items));
+  ipcMain.handle('pet:delete-memory-item', (_event, id) => deleteMemoryItem(id));
+  ipcMain.handle('pet:clear-memory-history', () => clearMemoryHistory());
+  ipcMain.handle('pet:set-memory-summary', (_event, summary) => setMemorySummary(summary));
+  ipcMain.handle('pet:clear-all-memory', () => clearAllMemory());
+
+  // —— 检查更新（C-UPDATE-CHECK@1）：仅提示；8s 超时；错误脱敏；不下载 ——
+  ipcMain.handle('pet:check-latest-release', () => checkLatestRelease());
+
+  // —— 系统浏览器打开白名单外链（C-EXTERNAL-LINK@1）——
+  ipcMain.handle('pet:open-external-url', (_event, url) => openExternalUrl(url));
+
+  // —— 真实应用版本（C-APP-INFO@1）——
+  ipcMain.handle('pet:get-app-version', () => getAppVersion());
+
+  // —— 系统字体枚举（C-FONT-LIST@1）：进程内缓存 + 失败内置降级 ——
+  ipcMain.handle('pet:list-system-fonts', () => listSystemFonts());
+
+  // —— 聊天记录导出（C-CHAT-EXPORT@1）：保存对话框 + UTF-8 写文件 ——
+  ipcMain.handle('pet:save-chat-export', (event, payload) => saveChatExport(event, payload));
+
+  // —— 文字样式窗口（C-TEXT-STYLE-WINDOW@1）：单例打开 / 幂等关闭 ——
+  ipcMain.handle('pet:open-text-style', () => openTextStyleWindow());
+  ipcMain.handle('pet:close-text-style', () => closeTextStyleWindow());
+
+  // —— 聊天输入条窗口（C-CHAT-WINDOW@1）：单例打开 / 幂等关闭 ——
+  ipcMain.handle('pet:open-chat-input', () => openChatInputWindow());
+  ipcMain.handle('pet:close-chat-input', () => closeChatInputWindow());
+
+  // —— 聊天总线（C-CHAT-BUS@1）：输入校验转发 / 结果与历史转发（窗口缺失静默）——
+  ipcMain.handle('pet:send-chat-input', (_event, text, requestId) => sendChatInput(text, requestId));
+  ipcMain.handle('pet:report-chat-result', (_event, payload) => {
+    reportChatResult(payload);
+    return true;
+  });
+  ipcMain.handle('pet:report-chat-log', (_event, messages) => {
+    reportChatLog(messages);
+    return true;
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -1208,6 +3875,222 @@ async function handleImportModel(event) {
 }
 
 /**
+ * 绝对路径 → 删除目标目录：若为存在的文件则取其父目录，否则视为目录本身。
+ * @param {string} absPath 绝对路径
+ * @returns {string} 目标目录绝对路径
+ */
+function resolveAbsoluteDeleteDir(absPath) {
+  let p = path.normalize(absPath);
+  try {
+    if (fs.existsSync(p) && fs.statSync(p).isFile()) {
+      p = path.dirname(p);
+    }
+  } catch (_err) {
+    // 无法 stat（权限 / 竞态等）：按目录本身处理，后续 exists 检查兜底
+  }
+  return p;
+}
+
+/**
+ * 将「删除模型」入参解析为目标模型目录的绝对路径（不做白名单校验）。
+ *
+ * 支持形态（与前端 `deleteModelFlow` 传入的 `rawUrl` / `id` / `url` 对齐）：
+ *   - 绝对磁盘路径（Windows 盘符 / UNC）：若是文件取 `path.dirname`，否则目录本身；
+ *   - `file:` / `file://` 本地文件 URL；
+ *   - 内置清单相对 URL：`models/<目录名>/<入口文件名>`（Electron 内置模型 rawUrl）；
+ *   - `petmodels://local/models/<目录名>/<入口文件名>`（已转协议的等价形态）；
+ *   - `petmodels://importroot/<编码目录名>/<编码入口文件名>`（模型存放目录）；
+ *   - `petmodels://external/<编码id>/<编码目录名>/<编码入口文件名>`（外部根）；
+ *   - 纯目录名（不含路径分隔符）：优先 `<MODELS_DIR>/<name>`，不存在再 `<IMPORT_ROOT>/<name>`。
+ *
+ * 统一取「模型目录第一级目录名」，与 scanLocalModels / scanImportRootModels /
+ * scanExternalRootModels 的目录语义保持一致。
+ *
+ * @param {string} idOrPath 模型入口 URL / 绝对路径 / 目录名
+ * @returns {string|null} 目标目录绝对路径；无法解析返回 null
+ */
+function resolveDeleteTargetDir(idOrPath) {
+  const key = String(idOrPath == null ? '' : idOrPath).trim();
+  if (!key) return null;
+
+  // 1) petmodels:// 自定义协议 URL（导入根 / 外部根 / 本地协议）
+  if (key.startsWith('petmodels:')) {
+    let u;
+    try {
+      u = new URL(key);
+    } catch (_err) {
+      return null;
+    }
+    // 逐段解码：避免把编码的 `/`（%2F）当成分隔符而打断分段
+    const segs = u.pathname
+      .split('/')
+      .filter((s) => s.length > 0)
+      .map((s) => {
+        try {
+          return decodeURIComponent(s);
+        } catch (_e) {
+          return s;
+        }
+      });
+
+    if (u.hostname === 'external') {
+      const id = segs.shift(); // 第一段为稳定 id
+      const root = findRoot(id);
+      if (!root || !root.path || segs.length === 0) return null;
+      return path.resolve(path.join(root.path, segs[0]));
+    }
+    if (u.hostname === 'importroot') {
+      if (typeof IMPORT_ROOT !== 'string' || !IMPORT_ROOT.trim()) return null;
+      if (segs.length === 0) return null;
+      return path.resolve(path.join(IMPORT_ROOT, segs[0]));
+    }
+    // 本地：协议根为 MODELS_PARENT，URL 形如 local/models/<dir>/<file>
+    if (u.hostname === 'local' && segs[0] === 'models' && segs.length >= 2) {
+      return path.resolve(path.join(MODELS_DIR, segs[1]));
+    }
+    return null;
+  }
+
+  // 2) file: 本地文件 URL
+  if (key.startsWith('file:')) {
+    try {
+      return resolveAbsoluteDeleteDir(fileURLToPath(key));
+    } catch (_err) {
+      return null;
+    }
+  }
+
+  // 3) 绝对磁盘路径
+  if (path.isAbsolute(key)) {
+    return resolveAbsoluteDeleteDir(key);
+  }
+
+  // 4) 内置清单相对 URL：models/<目录名>/<入口文件名>
+  const norm = key.replace(/\\/g, '/');
+  const segs = norm.split('/').filter((s) => s.length > 0);
+  if (segs[0] === 'models' && segs.length >= 2) {
+    return path.resolve(path.join(MODELS_DIR, segs[1]));
+  }
+
+  // 5) 纯目录名（不含路径分隔符）：优先 MODELS_DIR，其次 IMPORT_ROOT
+  if (!norm.includes('/')) {
+    const inModels = path.join(MODELS_DIR, key);
+    if (fs.existsSync(inModels)) return path.resolve(inModels);
+    if (typeof IMPORT_ROOT === 'string' && IMPORT_ROOT.trim()) {
+      const inRoot = path.join(IMPORT_ROOT, key);
+      if (fs.existsSync(inRoot)) return path.resolve(inRoot);
+    }
+    // 均不存在：仍返回内置路径，交由后续 exists 检查幂等处理
+    return path.resolve(inModels);
+  }
+
+  return null;
+}
+
+/**
+ * 从 models.json 中移除指向指定目录名的本地条目（删除模型后清理清单）。
+ *
+ * 直接读取原始清单文件并原地过滤，避免把 `readModelsManifest()` 合并进来的
+ * 导入 / 外部项（`petmodels://…`）误写回磁盘；保留 `_readme` 及其它未知字段。
+ *
+ * @param {string} dirName 已删除的模型目录名（MODELS_DIR 下一级目录名）
+ */
+function removeModelManifestEntry(dirName) {
+  if (!dirName) return;
+  let doc;
+  try {
+    doc = JSON.parse(fs.readFileSync(MODELS_MANIFEST, 'utf8'));
+  } catch (_err) {
+    return; // 清单缺失 / 损坏：无需清理（目录本身已删除）
+  }
+  if (!doc || !Array.isArray(doc.models)) return;
+
+  const before = doc.models.length;
+  doc.models = doc.models.filter((m) => {
+    if (!m || typeof m !== 'object') return true; // 非对象条目原样保留，不做破坏性改动
+    // 命中规则：id 等于目录名，或 url 形如 models/<dirName>/...
+    if (typeof m.id === 'string' && m.id === dirName) return false;
+    if (typeof m.url === 'string') {
+      const seg = m.url.split('/');
+      if (seg.length >= 3 && seg[0] === 'models' && seg[1] === dirName) return false;
+    }
+    return true;
+  });
+  if (doc.models.length === before) return;
+
+  try {
+    writeModelsManifest(doc);
+  } catch (err) {
+    console.error('[main] 更新模型清单失败：', err);
+  }
+}
+
+/**
+ * 处理「删除模型」（IPC `pet:delete-model` 的实现）。
+ *
+ * 语义对齐 Tauri `delete_model`：
+ *   - 入参解析为模型目录（见 `resolveDeleteTargetDir`）；
+ *   - 安全白名单：目标必须**严格位于** MODELS_DIR / importRoot / 任一外部根之下
+ *     （不含根本身），越界记录 warn 并返回 false，严禁删除白名单外目录；
+ *   - 幂等：目标不存在或不是目录 → 返回 false（不报错）；
+ *   - 删除：`fs.rmSync(target, { recursive: true, force: true })`；
+ *   - 清清单：目标在 MODELS_DIR 下时，从 models.json 移除对应条目（保留 _readme 等）。
+ *
+ * 任意异常均被捕获（打印日志，本功能不含密钥）并返回 false，绝不抛未捕获异常。
+ *
+ * @param {Electron.IpcMainInvokeEvent} _event
+ * @param {string} idOrPath 模型入口 URL / 绝对路径 / 目录名
+ * @returns {boolean} true=已删除；false=不存在 / 不允许 / 失败
+ */
+function handleDeleteModel(_event, idOrPath) {
+  try {
+    const target = resolveDeleteTargetDir(idOrPath);
+    if (!target) {
+      console.warn('[main] 删除模型：无法解析目标路径，已忽略。');
+      return false;
+    }
+
+    // 安全白名单：目标必须严格位于某个允许根「之下」（拒绝根本身与越界目录）
+    const allowedRoots = [MODELS_DIR];
+    if (typeof IMPORT_ROOT === 'string' && IMPORT_ROOT.trim()) allowedRoots.push(IMPORT_ROOT);
+    for (const r of EXTERNAL_MODELS) {
+      if (r && typeof r.path === 'string' && r.path.trim()) allowedRoots.push(r.path);
+    }
+    const isStrictlyInside = (t, root) =>
+      isPathInside(t, root) &&
+      path.resolve(t).toLowerCase() !== path.resolve(root).toLowerCase();
+    const allowed = allowedRoots.some((root) => isStrictlyInside(target, root));
+    if (!allowed) {
+      console.warn('[main] 删除模型：目标不在允许的模型目录内，已拒绝。');
+      return false;
+    }
+
+    // 幂等：不存在 / 非目录 → false
+    let stat;
+    try {
+      stat = fs.statSync(target);
+    } catch (_err) {
+      return false; // 目标不存在：视为已完成
+    }
+    if (!stat.isDirectory()) return false;
+
+    // 删除整个模型目录
+    fs.rmSync(target, { recursive: true, force: true });
+
+    // 清清单：仅当目标位于内置 MODELS_DIR 之下（models.json 只记录本地模型）
+    if (isStrictlyInside(target, MODELS_DIR)) {
+      const firstSeg = path.relative(MODELS_DIR, target).split(path.sep)[0];
+      removeModelManifestEntry(firstSeg);
+    }
+
+    return true;
+  } catch (err) {
+    console.error('[main] 删除模型失败：', err);
+    return false;
+  }
+}
+
+/**
  * 处理「选择外部模型文件夹」：弹目录选择器 → 追加该路径（按 path 去重，不覆盖已有）并持久化。
  * 该目录与内置 models/ 并存，扫描时合并进模型列表。
  * 用户取消：{ ok:false, canceled:true }；失败：{ ok:false, error }。
@@ -1522,9 +4405,10 @@ function createTray() {
     icon = nativeImage.createFromDataURL(TRAY_ICON_DATA_URL);
   }
   tray = new Tray(icon);
-  tray.setToolTip('Desktop Pet');
-  // 左键单击：快速显示 / 隐藏
-  tray.on('click', () => toggleWindowVisible());
+  tray.setToolTip('MoeDesktopPet');
+  // 左键单击：切换设置窗（已打开则关闭，否则创建/聚焦），与右键上下文菜单互不冲突。
+  // 右键菜单（setContextMenu）仍保留「显示/隐藏、设置、置顶、退出」。
+  tray.on('click', () => toggleSettingsWindow());
   updateTrayMenu();
 }
 
@@ -1540,6 +4424,11 @@ function updateTrayMenu() {
     {
       label: visible ? '隐藏' : '显示',
       click: () => toggleWindowVisible()
+    },
+    {
+      // 与主窗口齿轮入口共用同一创建逻辑（C-SETTINGS-WINDOW-SHELL@1 单例）
+      label: '设置',
+      click: () => createOrFocusSettingsWindow()
     },
     {
       label: '置顶',
@@ -1576,7 +4465,18 @@ function quitApp() {
 // 应用生命周期
 // ---------------------------------------------------------------------------
 app.whenReady().then(() => {
+  // Windows 系统通知需要稳定的 AppUserModelID（与 electron-builder 的 appId 一致），
+  // 否则开发态 / 非快捷方式启动时 `new Notification().show()` 可能静默不显示。
+  if (process.platform === 'win32') {
+    try {
+      app.setAppUserModelId('com.moedesktoppet.desktop');
+    } catch (err) {
+      console.warn('[main] 设置 AppUserModelID 失败（通知归属可能受影响）：', err && err.message);
+    }
+  }
+
   loadConfig();                 // 载入 userData/config.json（外部模型目录等，须在 ready 后）
+  initPomodoroEngine();         // 番茄钟后端引擎（独立于任何窗口生命周期，R2.5）
   registerPetModelsProtocol();  // 注册 petmodels://（须在窗口加载前完成）
   ensureModelsDir();            // 确保外部模型目录与首份清单存在
   registerIpc();
@@ -1600,6 +4500,11 @@ app.on('window-all-closed', () => {
 
 app.on('before-quit', () => {
   isQuitting = true;
+  // 停止后端 tick，避免退出过程中继续触发事件 / 通知
+  if (pomodoroTimer) {
+    clearInterval(pomodoroTimer);
+    pomodoroTimer = null;
+  }
 });
 
 // 防御性：未捕获异常不静默崩溃（便于定位前端/外壳问题）
@@ -1655,5 +4560,144 @@ module.exports = {
   __setImportRoot: (dir) => {
     IMPORT_ROOT = typeof dir === 'string' && dir.trim() ? dir : null;
     return IMPORT_ROOT;
-  }
+  },
+
+  // —— 设置窗口 / 番茄钟 / 大模型（C-CONFIG@2 / C-LLM@1）——
+  // 仅导出纯函数与只读快照，便于在不创建窗口的情况下做单元式断言；
+  // 刻意不导出 readLlmSection（可能含明文 key）。
+  /** 读取番茄钟时长配置节（纯函数） */
+  readPomodoroSection,
+  /** API Key 掩码（纯函数） */
+  maskApiKey,
+  /** `http(s)://` 合法性判定（纯函数） */
+  isHttpUrl,
+  /** 拼接 `{baseUrl}/chat/completions`（纯函数） */
+  buildChatEndpoint,
+  /** 错误文本脱敏 + 截断（纯函数） */
+  sanitizeErrorDetail,
+  /** 当前番茄钟运行态快照（只读） */
+  getPomodoroSnapshot: () => pomodoroSnapshot(),
+  /** 当前 LLM 配置视图（掩码；只读） */
+  getLlmConfigView,
+  // —— 大模型列模型 / 主题（C-LLM@2.2 / C-THEME@1）——
+  /** 获取模型列表（可注入 baseUrl 覆盖；IO 探测用） */
+  handleListLlmModels,
+  /** 解析 /models 响应体为 id 列表（纯函数） */
+  parseModelsFromResponse,
+  /** 拼接 `{baseUrl}/models`（纯函数） */
+  buildModelsEndpoint,
+  /** 读取主题（缺失/非法 → 'dark'；不写盘） */
+  readTheme,
+  /** 写入主题（仅白名单；RMW 保留其它键） */
+  applyTheme,
+  /** 是否为合法主题值（纯函数） */
+  isValidTheme,
+  /** 是否已存在设置窗口（只读） */
+  hasSettingsWindow: () => !!settingsWindow && !settingsWindow.isDestroyed(),
+  /** 切换设置窗口（托盘左键：存在→关闭，不存在→创建/聚焦） */
+  toggleSettingsWindow,
+
+  // —— 角色设定 / 气泡样式（C-CHAT-PREFS@3 / C-SYSTEM-PROMPT@1）——
+  // 导出纯函数与函数级入口，便于在临时 userData 下做归一化 / 严格 RMW 断言；
+  // 不导出任何含 Key 的读取（chat 节不含 Key，安全）。
+  /** 严格读取整份配置（缺失→{}；损坏/顶层非对象→null） */
+  readConfigDocStrict,
+  /** 读取 chat 节（归一化，宽松读，不写盘；systemPrompt 为原始值） */
+  readChatSection,
+  /** 写入 chat 节（严格 RMW） */
+  writeChatSection,
+  /** chat 配置视图（七字段归一化；systemPrompt 已按 uiLanguage 解析） */
+  getChatPrefsView,
+  /** 局部更新 chat 配置（白名单七字段合并 + 严格 RMW） */
+  applyChatPrefs,
+  /** 默认 chat 配置（新对象；systemPrompt 保留原始空串） */
+  defaultChatPrefs,
+  /** 内置默认系统提示词（只读字符串常量） */
+  DEFAULT_SYSTEM_PROMPT_ZH,
+  DEFAULT_SYSTEM_PROMPT_EN,
+  /** 解析有效系统提示词（空/旧默认 → 按语言新默认；纯函数） */
+  resolveSystemPrompt,
+  /** 归一化函数（便于逐字段断言） */
+  normalizePetName,
+  normalizeSystemPrompt,
+  normalizeBubbleColor,
+  normalizeBubbleTextColor,
+  normalizeBubbleStrokeColor,
+  normalizeBubbleFontFamily,
+  normalizeBubbleFontSize,
+  normalizeStrokeWidth,
+  normalizeChatSection,
+
+  // —— UI 偏好 / 版本 / 字体 / 导出 / 文字样式窗 ——
+  // （C-UI-PREFS@2 / C-APP-INFO@1 / C-FONT-LIST@1 / C-CHAT-EXPORT@1 / C-TEXT-STYLE-WINDOW@2）
+  /** 读取 ui 节（归一化，宽松读，不写盘） */
+  readUiSection,
+  /** 归一化整份 ui 节（纯函数） */
+  normalizeUiSection,
+  /** 归一化界面语言（纯函数） */
+  normalizeUiLanguage,
+  /** UI 偏好视图（只读） */
+  getUiPrefsView,
+  /** 局部更新 UI 偏好（3 字段白名单 + 严格 RMW） */
+  applyUiPrefs,
+  /** 默认 UI 偏好（新对象） */
+  defaultUiPrefs,
+  /** 真实应用版本（失败回退 1.1.0） */
+  getAppVersion,
+  /** 内置默认字体列表（只读副本） */
+  DEFAULT_SYSTEM_FONTS: DEFAULT_SYSTEM_FONTS.slice(),
+  /** 字体注册表输出解析（纯函数） */
+  parseFontRegistryOutput,
+  /** 字体清单清洗（trim/去重/排序/截断，纯函数） */
+  cleanSystemFontList,
+  /** 列出系统字体（缓存 + 失败降级） */
+  listSystemFonts,
+  /** 归一化导出格式（纯函数） */
+  normalizeChatExportFormat,
+  /** 清洗导出文件名（纯函数） */
+  sanitizeChatExportFileName,
+  /** 校验导出入参（纯函数） */
+  validateChatExportPayload,
+  /** 保存聊天记录（保存对话框 + UTF-8 写文件） */
+  saveChatExport,
+  /** 是否已存在文字样式窗口（只读） */
+  hasTextStyleWindow: () => !!textStyleWindow && !textStyleWindow.isDestroyed(),
+  /** 打开文字样式窗口（单例） */
+  openTextStyleWindow,
+  /** 关闭文字样式窗口（幂等） */
+  closeTextStyleWindow,
+
+  // —— AI 记忆（C-MEMORY@1）：真实实现（userData/memory.json）——
+  // 导出以便在临时 userData 下断言原子写 / 裁剪 / 损坏拒写；不导出正文以外的敏感信息。
+  getMemoryPath,
+  getMemoryStateView,
+  setMemorySettings,
+  appendMemoryItems,
+  deleteMemoryItem,
+  clearMemoryHistory,
+  setMemorySummary,
+  clearAllMemory,
+  /** 归一化纯函数（便于逐字段断言） */
+  normalizeMemoryHistoryLimit,
+  normalizeMemorySummary,
+  normalizeMemoryDoc,
+  defaultMemoryStateView,
+
+  // —— 检查更新 / 外链（C-UPDATE-CHECK@1 / C-EXTERNAL-LINK@1）——
+  checkLatestRelease,
+  parseSemver,
+  compareSemver,
+  isAllowedExternalUrl,
+  openExternalUrl,
+  UPDATE_RELEASES_LATEST_URL,
+  EXTERNAL_URL_ALLOWED_PREFIX,
+
+  /** 是否已存在聊天输入条窗口（只读） */
+  hasChatInputWindow: () => !!chatInputWindow && !chatInputWindow.isDestroyed(),
+  /** 创建系统托盘（仅测试钩子：可用 fake Tray 断言左键 toggle 与右键菜单） */
+  createTray,
+  /** 聊天总线转发（窗口缺失静默；仅测试钩子，无副作用） */
+  sendChatInput,
+  reportChatResult,
+  reportChatLog
 };

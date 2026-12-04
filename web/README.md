@@ -1,4 +1,4 @@
-# DesktopPetWeb · Web 渲染前端
+# MoeDesktopPet · Web 渲染前端
 
 桌宠软件的 **Web 渲染层**，一套代码同时供 **Electron** 与 **Tauri** 两套外壳复用。
 

@@ -12,3 +12,7 @@ web/vendor/live2dcubismcore.min.js
 
 # Inno Setup 构建产物
 dist-inno/
+
+# verification evidence & plans
+.resultverify/
+.codeartsdoer/
