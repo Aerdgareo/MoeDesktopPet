@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "DesktopPet",
-  "version": "1.0.4",
-  "identifier": "com.ict.desktoppet.web",
+  "productName": "MoeDesktopPet",
+  "version": "2.0.0",
+  "identifier": "com.moedesktoppet.desktop",
   "build": {
     "frontendDist": "../web"
   },
@@ -11,7 +11,7 @@
     "windows": [
       {
         "label": "main",
-        "title": "DesktopPet",
+        "title": "MoeDesktopPet",
         "resizable": false,
         "transparent": true,
         "decorations": false,

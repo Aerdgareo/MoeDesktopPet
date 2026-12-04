@@ -1,0 +1,163 @@
+/**
+ * inputBar.css —— 独立悬浮聊天输入条（chta-input.html）
+ *
+ * 目标窗口：560x104、无边框、透明、置顶、不显示任务栏（C-CHAT-WINDOW@1）。
+ * 本样式只负责「透明窗口内绘制一条深色圆角输入条」：
+ *   - html/body 透明、无外边距、禁用滚动，避免出现白底/滚动条；
+ *   - 输入条使用半透明深色背景 + 细边框 + 圆角 + 轻阴影；
+ *   - 白字、聚焦描边、禁用态清晰可辨；
+ *   - 关闭 / 发送按钮均为 no-drag，保证可点击（根条为 drag 可拖动窗口）。
+ *
+ * R13 整条拖动（双壳并存，互不冲突）：
+ *   - Electron：`-webkit-app-region: drag`（根条）/ `no-drag`（textarea/button/status）；
+ *   - Tauri WebView2 不识别 `-webkit-app-region`，改由 chat-input.html 根元素上的
+ *     `data-tauri-drag-region` 提供；子控件不带该属性，因此仍可聚焦、选择文本与点击。
+ */
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  background: transparent;
+  overflow: hidden;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+:root {
+  /* 深色半透明卡片；边框使用暖棕色（任务指定 #6E5A49），聚焦用更亮的金色描边 */
+  --chat-bar-bg: rgba(20, 22, 30, 0.94);
+  --chat-bar-border: #6e5a49;
+  --chat-bar-text: #ffffff;
+  --chat-bar-placeholder: rgba(255, 255, 255, 0.55);
+  --chat-bar-focus: #c9a36a;
+  --chat-bar-radius: 14px;
+  --chat-bar-status: rgba(255, 255, 255, 0.72);
+  --chat-bar-status-ok: #a8e6a1;
+  --chat-bar-status-error: #ff9a9a;
+}
+
+/* 根输入条：铺满窗口并留 12px 外边距，形成「悬浮圆角卡片」观感 */
+#pet-chat-input-bar[data-role="chat-input-bar"] {
+  position: fixed;
+  inset: 0;
+  margin: 12px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 8px;
+  padding: 8px 12px;
+  background: var(--chat-bar-bg);
+  border: 1px solid var(--chat-bar-border);
+  border-radius: var(--chat-bar-radius);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.38);
+  color: var(--chat-bar-text);
+  font-family: "Microsoft YaHei", "PingFang SC", system-ui, -apple-system, sans-serif;
+  /* 整条可拖动悬浮窗；内部交互控件单独设为 no-drag */
+  -webkit-app-region: drag;
+}
+
+/* 文本输入：占满剩余宽度，auto 高度（JS 调整 height），单行起步 */
+#pet-chat-input-bar textarea[data-role="chat-input-text"] {
+  flex: 1 1 auto;
+  min-width: 0;
+  resize: none;
+  border: 1px solid transparent;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--chat-bar-text);
+  font: inherit;
+  font-size: 14px;
+  line-height: 1.4;
+  padding: 8px 10px;
+  min-height: 40px;
+  max-height: 64px;
+  overflow-y: auto;
+  outline: none;
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.6);
+  cursor: text;
+  /* no-drag 保证在拖动条内仍可聚焦、输入与选择文本（Electron） */
+  -webkit-app-region: no-drag;
+}
+
+#pet-chat-input-bar textarea[data-role="chat-input-text"]::placeholder {
+  color: var(--chat-bar-placeholder);
+}
+
+/* 聚焦描边：金色边框 + 柔和外发光 */
+#pet-chat-input-bar textarea[data-role="chat-input-text"]:focus {
+  border-color: var(--chat-bar-focus);
+  box-shadow: 0 0 0 2px rgba(201, 163, 106, 0.35);
+}
+
+/* 发送 / 关闭按钮：同高、圆角、可点 */
+#pet-chat-input-bar button[data-role="chat-input-send"],
+#pet-chat-input-bar button[data-role="chat-input-close"] {
+  flex: 0 0 auto;
+  height: 40px;
+  border: 1px solid var(--chat-bar-border);
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--chat-bar-text);
+  font: inherit;
+  font-size: 14px;
+  cursor: pointer;
+  -webkit-app-region: no-drag;
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.6);
+  transition: background 0.15s ease, border-color 0.15s ease, opacity 0.15s ease;
+}
+
+#pet-chat-input-bar button[data-role="chat-input-send"] {
+  padding: 0 16px;
+}
+
+#pet-chat-input-bar button[data-role="chat-input-close"] {
+  width: 40px;
+  padding: 0;
+  font-size: 20px;
+  line-height: 1;
+}
+
+#pet-chat-input-bar button[data-role="chat-input-send"]:hover:not(:disabled),
+#pet-chat-input-bar button[data-role="chat-input-close"]:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.16);
+  border-color: var(--chat-bar-focus);
+}
+
+#pet-chat-input-bar button[data-role="chat-input-send"]:focus-visible,
+#pet-chat-input-bar button[data-role="chat-input-close"]:focus-visible {
+  outline: 2px solid var(--chat-bar-focus);
+  outline-offset: 1px;
+}
+
+/* 禁用态（发送中）：降低不透明度且禁用指针 */
+#pet-chat-input-bar button[data-role="chat-input-send"]:disabled,
+#pet-chat-input-bar button[data-role="chat-input-close"]:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+/* 状态行：换行独占一行，小字、单行省略，按状态着色 */
+#pet-chat-input-bar [data-role="chat-input-status"] {
+  flex: 1 1 100%;
+  min-height: 14px;
+  font-size: 12px;
+  line-height: 1.2;
+  color: var(--chat-bar-status);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  -webkit-app-region: no-drag;
+}
+
+#pet-chat-input-bar [data-role="chat-input-status"][data-state="ok"] {
+  color: var(--chat-bar-status-ok);
+}
+
+#pet-chat-input-bar [data-role="chat-input-status"][data-state="error"] {
+  color: var(--chat-bar-status-error);
+}

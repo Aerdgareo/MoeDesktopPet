@@ -1,0 +1,114 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta http-equiv="X-UA-Compatible" content="IE=edge" />
+  <!-- 允许深色/浅色原生控件：具体主题由 JS 读取后写入 documentElement[data-theme] -->
+  <meta name="color-scheme" content="dark light" />
+  <title data-i18n="settings.windowTitle">MoeDesktopPet · 设置</title>
+  <!-- 普通页面样式（非穿透/浮层）：所有区块按文档流排布，随窗口尺寸回流 -->
+  <link rel="stylesheet" href="./src/settings/settings.css" />
+</head>
+<body>
+  <!-- 设置页根容器：横向「左侧导航 + 右侧内容区」布局，普通文档流，可滚动 -->
+  <div id="settings-app" class="settings-shell">
+    <!-- 顶部工具区：品牌 + 语言/启动提示 + 主题切换（C-THEME@1.4 / C-I18N@1 / R12.3 / R14） -->
+    <header class="settings-header">
+      <div class="settings-header__brand">
+        <h1 class="settings-header__title" data-i18n="settings.brandTitle">MoeDesktopPet 设置</h1>
+        <!-- 版本号：由 settings/main.js 读取 bridge.getAppVersion() 回填，失败回退 1.1.0 -->
+        <span class="settings-header__version" data-role="app-version" data-i18n-title="settings.versionTitle" title="应用版本">v1.1.0</span>
+      </div>
+      <div class="settings-header__tools">
+        <!-- 保存失败提示（仅本次生效），默认隐藏，失败时显示 3s -->
+        <span class="settings-header__theme-hint" data-role="theme-hint" hidden></span>
+        <span class="settings-header__theme-hint" data-role="language-hint" hidden></span>
+        <span class="settings-header__theme-hint" data-role="ui-pref-hint" hidden></span>
+
+        <!-- 语言切换：data-role="ui-language-toggle" 容器 + data-language-choice="zh|en" 按钮 -->
+        <div class="settings-theme-toggle" role="group" data-role="ui-language-toggle" aria-label="语言切换" data-i18n-aria-label="settings.language.groupLabel">
+          <button class="settings-theme-btn" type="button" data-language-choice="zh" aria-pressed="false" title="中文" aria-label="中文" data-i18n-title="settings.language.zhTitle" data-i18n-aria-label="settings.language.zhTitle">中</button>
+          <button class="settings-theme-btn" type="button" data-language-choice="en" aria-pressed="false" title="English" aria-label="English" data-i18n-title="settings.language.enTitle" data-i18n-aria-label="settings.language.enTitle">EN</button>
+        </div>
+        <!-- 主题切换按钮组：图标按钮（dark=月亮 / beige=太阳），当前主题加 is-active 与 aria-pressed="true" -->
+        <div class="settings-theme-toggle" role="group" aria-label="主题切换" data-i18n-aria-label="settings.theme.groupLabel">
+          <button class="settings-theme-btn" type="button" data-role="theme-toggle" data-theme-choice="dark" aria-pressed="false" title="暗色主题" aria-label="暗色主题" data-i18n-title="settings.theme.darkTitle" data-i18n-aria-label="settings.theme.darkTitle">
+            <!-- 月亮图标（月牙），颜色随 currentColor -->
+            <svg class="theme-icon theme-icon--moon" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" focusable="false">
+              <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
+            </svg>
+            <span class="visually-hidden" data-i18n="settings.theme.dark">暗色</span>
+          </button>
+          <button class="settings-theme-btn" type="button" data-role="theme-toggle" data-theme-choice="beige" aria-pressed="false" title="米色主题" aria-label="米色主题" data-i18n-title="settings.theme.beigeTitle" data-i18n-aria-label="settings.theme.beigeTitle">
+            <!-- 太阳图标（圆 + 八道光芒），颜色随 currentColor -->
+            <svg class="theme-icon theme-icon--sun" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" focusable="false">
+              <circle cx="12" cy="12" r="4" />
+              <g stroke="currentColor" stroke-width="2" stroke-linecap="round">
+                <line x1="12" y1="2" x2="12" y2="4" />
+                <line x1="12" y1="20" x2="12" y2="22" />
+                <line x1="2" y1="12" x2="4" y2="12" />
+                <line x1="20" y1="12" x2="22" y2="12" />
+                <line x1="4.93" y1="4.93" x2="6.34" y2="6.34" />
+                <line x1="17.66" y1="17.66" x2="19.07" y2="19.07" />
+                <line x1="4.93" y1="19.07" x2="6.34" y2="17.66" />
+                <line x1="17.66" y1="6.34" x2="19.07" y2="4.93" />
+              </g>
+            </svg>
+            <span class="visually-hidden" data-i18n="settings.theme.beige">米色</span>
+          </button>
+        </div>
+      </div>
+    </header>
+
+    <div class="settings-layout">
+      <!-- 左侧竖导航：data-tab 由 settings/main.js 绑定切换（C-LAYOUT@1.1） -->
+      <nav class="settings-sidebar" role="tablist" aria-label="设置分类" data-i18n-aria-label="settings.navLabel">
+        <button id="tab-general-btn" class="settings-nav-item is-active" type="button" data-tab="general" role="tab" aria-selected="true" aria-controls="tab-general" data-i18n="settings.nav.general">通用</button>
+        <!-- 文字样式页：原独立「文字样式」窗整合至此（C-TEXT-STYLE-UI@1 控件 + 关于区） -->
+        <button id="tab-appearance-btn" class="settings-nav-item" type="button" data-tab="appearance" role="tab" aria-selected="false" aria-controls="tab-appearance" data-i18n="settings.nav.appearance">文字样式</button>
+        <button id="tab-pomodoro-btn" class="settings-nav-item" type="button" data-tab="pomodoro" role="tab" aria-selected="false" aria-controls="tab-pomodoro" data-i18n="settings.nav.pomodoro">番茄钟</button>
+        <button id="tab-llm-btn" class="settings-nav-item" type="button" data-tab="llm" role="tab" aria-selected="false" aria-controls="tab-llm" data-i18n="settings.nav.llm">大模型</button>
+        <!-- 第四个导航页：对话与记忆（C-SETTINGS-NAV@1），懒加载 memoryTab.js -->
+        <button id="tab-memory-btn" class="settings-nav-item" type="button" data-tab="memory" role="tab" aria-selected="false" aria-controls="tab-memory" data-i18n="settings.nav.memory">对话与记忆</button>
+      </nav>
+
+      <!-- 右侧内容区：四个页签面板（显隐/懒加载/ready 条/清理逻辑由 settings/main.js 维持不变） -->
+      <main class="settings-body">
+        <!-- 通用页签：由 main.js 委派 settingsPanel + remote 适配器内联构建 -->
+        <section id="tab-general" class="settings-panel" data-tab-panel="general" role="tabpanel" aria-labelledby="tab-general-btn"></section>
+
+        <!-- 文字样式页签：由 main.js 动态 import textStyleTab.js 挂载（缺失时降级） -->
+        <section id="tab-appearance" class="settings-panel" data-tab-panel="appearance" role="tabpanel" aria-labelledby="tab-appearance-btn" hidden></section>
+
+        <!-- 番茄钟页签：由 main.js 动态 import pomodoroTab.js 挂载（缺失时降级） -->
+        <section id="tab-pomodoro" class="settings-panel" data-tab-panel="pomodoro" role="tabpanel" aria-labelledby="tab-pomodoro-btn" hidden></section>
+
+        <!-- 大模型页签：由 main.js 动态 import llmTab.js 挂载（缺失时降级） -->
+        <section id="tab-llm" class="settings-panel" data-tab-panel="llm" role="tabpanel" aria-labelledby="tab-llm-btn" hidden></section>
+
+        <!-- 对话与记忆页签：由 main.js 动态 import memoryTab.js 挂载（缺失时降级；模块由 T8 提供） -->
+        <section id="tab-memory" class="settings-panel" data-tab-panel="memory" role="tabpanel" aria-labelledby="tab-memory-btn" hidden></section>
+      </main>
+    </div>
+
+    <!-- 页脚偏好：启动提示 + 双击角色打开聊天输入框（C-UI-PREFS@2） -->
+    <footer class="settings-footer" data-role="startup-hint-footer">
+      <!-- 启动提示开关：读/写 ui prefs.chatStartupHintDismissed，勾选=不再显示 -->
+      <label class="settings-footer__item" data-role="startup-hint-label">
+        <input type="checkbox" data-role="startup-hint-toggle" />
+        <span data-i18n="settings.startupHint.label">不再显示启动提示</span>
+      </label>
+      <!-- 双击开关：读/写 ui prefs.chatOpenOnDoubleClick（默认 true），保存失败回滚并提示 -->
+      <label class="settings-footer__item" data-role="double-click-label">
+        <input type="checkbox" data-role="chat-double-click-toggle" checked />
+        <span data-i18n="settings.doubleClick.label">双击角色打开聊天输入框</span>
+      </label>
+      <span class="settings-footer__hint" data-role="double-click-hint" hidden></span>
+    </footer>
+  </div>
+
+  <!-- 设置页入口（ESM） -->
+  <script type="module" src="./src/settings/main.js"></script>
+</body>
+</html>

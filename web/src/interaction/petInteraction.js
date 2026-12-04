@@ -1,7 +1,7 @@
 /**
  * petInteraction.js —— 桌宠交互：视线跟随 / 命中判定 / 拖拽（仅模型）/ 点击反应 / 穿透联动
  *
- * 交互契约（C-PET-INTERACTION@2，多实例）：
+ * 交互契约（C-PET-INTERACTION@3，多实例）：
  *  1) 视线跟随：app.ticker 每帧对**所有可见实例**调用 model.focus(...)。参照中心不在画布中心，
  *     而是上移到「人物头部」：有 hit areas 的模型用画布包围盒上部 headAnchorRatio（≈25%）；
  *     无 hit areas 的导入模型改用「绘制内容包围盒」（水平中心 + 内容高度上部 headAnchorRatio），
@@ -21,16 +21,20 @@
  *     把躯干参数（ParamBodyAngleX/Z）缩放到 ~0.25 倍，避免鼠标悬停躯干时人物整体左右晃动。
  *  6) 滚轮缩放：光标悬停命中**任一实例**时，wheel 按 deltaY 每格 ±wheelZoomStep（默认 5%）
  *     全局缩放（所有实例同步，见 C-MODEL-INSTANCES@1 的 setScalePercent），并回调 onScaleChange；
- *     悬停在设置面板上时交还 DOM。
- *  7) 穿透联动：实时判断「命中任一实例 或 命中设置面板 UI」，变化时回调 bridge.setInteractive()。
+ *     悬停在窗口内 UI（齿轮 FAB）上时交还 DOM。
+ *  7) 穿透联动：实时判断「命中任一实例 或 命中窗口内 UI（齿轮 FAB）」，变化时回调 bridge.setInteractive()。
  *     - Electron：在 mousemove 上判断（穿透态仍能收到 mousemove，forward:true）；
  *     - Tauri：以约 20fps 轮询 Rust 的 poll_cursor 拿到窗口内光标坐标后判断
  *       （setIgnoreCursorEvents 不转发 mousemove，故穿透态需靠轮询探测）。
  *     两分支共用同一套 `hitTestInstance || isPointerOverUI` 判定。
+ *  8) 双击判定：仅「按下且位移 < dragThreshold」的点击参与。同一实例在 tapDoubleWindowMs
+ *     （默认 400ms）内的第二次点击 → 调用一次 options.onDoubleTap(id) 并清空计时；不同实例、
+ *     超出时间窗、拖拽（含越界回弹）均不组成双击。两次点击仍各自触发 reactTap 反应。
  */
 
 const DEFAULT_OPTIONS = {
   dragThreshold: 8,          // 像素：区分点击与拖拽
+  tapDoubleWindowMs: 400,    // 双击时间窗（毫秒）：同一实例窗口内第二次点击算双击
   enableFocus: true,         // 是否开启视线跟随
   autoPenetration: null,     // null = 依据 bridge.canForwardMouseMove || bridge.canPollCursor 自动决定
   tapMotionGroups: ['Tap', 'tap_body', 'tap_head', 'flick_head', 'shake'],
@@ -48,10 +52,13 @@ const DEFAULT_OPTIONS = {
  *   app: object,                        // PIXI.Application
  *   modelLoader: object,               // 见 modelLoader.js（C-MODEL-INSTANCES@1）
  *   bridge: object,                    // 见 bridge.js
- *   isPointerOverUI?: (x:number,y:number)=>boolean, // 设置面板命中判定
+ *   isPointerOverUI?: (x:number,y:number)=>boolean, // 窗口内 UI 命中判定（主窗口为齿轮 FAB）
  *   options?: {
  *     onScaleChange?: (percent:number)=>void,
  *     onInstanceMoved?: (id:string,x:number,y:number)=>void,
+ *     onDoubleTap?: (id:string)=>void, // 同一实例 400ms 内第二次点击（主窗口用于打开聊天输入条）
+ *     tapDoubleWindowMs?: number,      // 双击时间窗（毫秒，默认 400）
+ *     onTap?: (id:string)=>void,       // 单击（非拖拽）命中实例后回调（主窗口本轮不传）
  *     [key:string]: any
  *   }
  * }} deps
@@ -71,7 +78,21 @@ function createPetInteraction(deps) {
   const app = deps.app;
   const modelLoader = deps.modelLoader;
   const bridge = deps.bridge;
-  const isPointerOverUI = typeof deps.isPointerOverUI === 'function' ? deps.isPointerOverUI : () => false;
+  const rawIsPointerOverUI = typeof deps.isPointerOverUI === 'function' ? deps.isPointerOverUI : () => false;
+  /**
+   * UI 命中判定（主窗口 = 齿轮 FAB）。内嵌设置面板退役后，这是唯一的 DOM UI 命中源。
+   * 容错：判定回调异常一律视为「未命中」，避免一次 DOM 查询失败中断悬停/拖拽联动。
+   * @param {number} x
+   * @param {number} y
+   * @returns {boolean}
+   */
+  function isPointerOverUI(x, y) {
+    try {
+      return !!rawIsPointerOverUI(x, y);
+    } catch (err) {
+      return false;
+    }
+  }
   const options = { ...DEFAULT_OPTIONS, ...(deps.options || {}) };
 
   // 未显式指定时：具备 mousemove 转发（Electron）或「光标轮询」（Tauri）能力的外壳，
@@ -89,7 +110,8 @@ function createPetInteraction(deps) {
     dragStartModel: { x: 0, y: 0 },  // 拖拽起点时「被拖实例」的 model.x/model.y
     lastPointer: null,
     interactive: null,              // 最近一次下发的「可点」状态
-    bounce: null                    // 回弹目标 { instanceId, targetX, targetY }，由 ticker 逐帧缓动收敛
+    bounce: null,                   // 回弹目标 { instanceId, targetX, targetY }，由 ticker 逐帧缓动收敛
+    lastTap: null                   // 上一次有效点击 { id, atMs }，用于 400ms 同实例双击判定
   };
 
   let modelLoaderRef = modelLoader;
@@ -403,7 +425,7 @@ function createPetInteraction(deps) {
 
   /**
    * 悬停判定（Electron mousemove 与 Tauri pollOnce 共用）：
-   * 命中任一实例 或 命中设置面板 UI → 可点；否则穿透。
+   * 命中任一实例 或 命中窗口内 UI（齿轮 FAB）→ 可点；否则穿透。
    */
   function updateHover(x, y) {
     const hit = hitTestInstance(x, y);
@@ -427,7 +449,7 @@ function createPetInteraction(deps) {
   // Tauri 的 setIgnoreCursorEvents(true) 不转发 mousemove，穿透态下前端收不到鼠标事件，
   // 无法用 mousemove 做悬停探测。故改为以固定间隔向 Rust 轮询「窗口内光标坐标」
   // （lib.rs 的 poll_cursor 命令），在前端完成命中判定后切换穿透：
-  //   命中任一实例 / 设置面板 → 可点；其余区域 → 穿透（点击下传到桌面）。
+  //   命中任一实例 / 齿轮 FAB → 可点；其余区域 → 穿透（点击下传到桌面）。
 
   /** 轮询间隔（ms）：过高增加跨进程 IPC 频次，过低则进入/离开模型有可感延迟 */
   const POLL_INTERVAL_MS = 50;
@@ -615,7 +637,7 @@ function createPetInteraction(deps) {
     const x = e.clientX;
     const y = e.clientY;
 
-    // 命中设置面板等 UI：放行给 DOM，不拦截
+    // 命中窗口内 UI（齿轮 FAB）：放行给 DOM，不拦截
     if (isPointerOverUI(x, y)) return;
 
     // 未命中任一实例：把事件「放行」给桌面（窗口此时应处于穿透态）
@@ -655,6 +677,42 @@ function createPetInteraction(deps) {
     if (!state.dragging) setInteractive(false);
   }
 
+  /**
+   * 双击时间窗（毫秒）：仅接受有限非负数，非法值回退默认 400。
+   * @returns {number}
+   */
+  function tapDoubleWindowMs() {
+    const n = Number(options.tapDoubleWindowMs);
+    return Number.isFinite(n) && n >= 0 ? n : DEFAULT_OPTIONS.tapDoubleWindowMs;
+  }
+
+  /**
+   * 点击收尾的「单击 / 双击」判定（C-PET-INTERACTION@3）。
+   * - 同一实例、距上次点击 ≤ 时间窗 → onDoubleTap(id) 恰好一次，并清空计时（第三次重新起算）；
+   * - 否则记录本次点击，若提供 onTap 则调用。
+   * - 不同实例 / 超出时间窗均不组成双击；回调异常全部隔离。
+   * @param {string} hitId 命中实例 id
+   */
+  function notifyTapOrDoubleTap(hitId) {
+    const now = Date.now();
+    const prev = state.lastTap;
+    if (prev && prev.id === hitId && now - prev.atMs <= tapDoubleWindowMs()) {
+      state.lastTap = null;
+      if (typeof options.onDoubleTap === 'function') {
+        try {
+          options.onDoubleTap(hitId);
+        } catch (_) { /* 回调异常不影响交互 */ }
+      }
+      return;
+    }
+    state.lastTap = { id: hitId, atMs: now };
+    if (typeof options.onTap === 'function') {
+      try {
+        options.onTap(hitId);
+      } catch (_) { /* 回调异常不影响交互 */ }
+    }
+  }
+
   function finishInteraction(x, y) {
     const wasPending = state.pending;
     const wasDragging = state.dragging;
@@ -662,9 +720,11 @@ function createPetInteraction(deps) {
     state.pending = false;
     state.dragging = false;
 
-    // 点击（按下且几乎未移动）→ 触发命中实例的动作/表情
+    // 点击（按下且几乎未移动）→ 触发命中实例的动作/表情，并做单击/双击判定
     if (wasPending && !wasDragging && hitId) {
       triggerTapReaction(hitId);
+      // 双击判定：同实例 400ms 内第二次点击才回调 onDoubleTap；拖拽分支不会进入这里
+      notifyTapOrDoubleTap(hitId);
     }
 
     // 拖拽结束且未进入回弹 → 回弹收敛分支不适用时才在此回调（恰好一次）
@@ -765,7 +825,7 @@ function createPetInteraction(deps) {
     const x = e.clientX;
     const y = e.clientY;
 
-    // 悬停在设置面板等 UI 上：交还 DOM 处理面板内滚动，不做缩放
+    // 悬停在窗口内 UI（齿轮 FAB）上：交还 DOM，不做缩放
     if (isPointerOverUI(x, y)) return;
 
     // 仅当光标悬停在任一人物的可见区域才缩放，其余透明处滚轮不生效（可穿透给桌面）
@@ -828,6 +888,7 @@ function createPetInteraction(deps) {
     state.bounce = null;
     state.draggingInstanceId = null;
     state.moveNotified = false;
+    state.lastTap = null;            // 拆装后不残留上一轮双击计时
     stopPolling();
     window.removeEventListener('mousemove', onMouseMove);
     window.removeEventListener('mousedown', onMouseDown);
@@ -850,6 +911,7 @@ function createPetInteraction(deps) {
         state.moveNotified = false;
         state.lastPointer = null;
         state.bounce = null;
+        state.lastTap = null;
         stopPolling(); // 停用交互时无需轮询
       } else if (state.autoPenetration) {
         startPolling(); // 重新启用：恢复轮询

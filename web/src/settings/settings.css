@@ -1,0 +1,670 @@
+/**
+ * settings.css —— 独立设置窗口普通页面样式（左侧导航 + 右侧内容区 + 双主题）
+ *
+ * 主题契约：C-THEME@1.5
+ *  - `:root`（等价深色）与 `:root[data-theme="beige"]` 定义两套基础色板与别名；
+ *  - 通用别名（--pet-* / --llm-* / --pt-*）以 var() 引用基础色，天然跟随主题切换；
+ *  - 仅少数语义色（--pet-danger-*）在两套主题下取不同字面值，故逐主题定义。
+ *
+ * 布局契约：C-LAYOUT@1.2
+ *  - .settings-shell 纵向 flex；.settings-layout 横向 flex（侧栏 + 内容区）；
+ *  - 侧栏固定宽约 180px 竖排导航；内容区为卡片式面板，可纵向滚动。
+ *
+ * 覆盖策略：settingsPanel 在运行时向 <head> 注入 `.pet-panel{position:fixed;...}`，
+ * 该动态样式在 <link> 之后，故此处一律使用 `#tab-general .pet-panel` 这类更高
+ * 特异性选择器压过原始规则；卡片的底色/描边/阴影由 `.settings-panel` 统一提供，
+ * 内嵌 `.pet-panel` 改为透明背景以避免双重底色。
+ */
+
+/* ============================================================
+ * 主题变量：深色（默认）
+ * ============================================================ */
+:root {
+  color-scheme: dark;
+
+  /* —— 基础色板（C-THEME@1.5）—— */
+  --bg: #161821;
+  --bg-elev: #1f2230;
+  --bg-panel: rgba(255, 255, 255, 0.04);
+  --border: rgba(255, 255, 255, 0.12);
+  --text: #e8e8f0;
+  --text-dim: #9aa0b3;
+  --accent: #5b9dff;
+  --surface-sunken: rgba(0, 0, 0, 0.22);
+  --input-bg: rgba(0, 0, 0, 0.28);
+  --input-border: rgba(255, 255, 255, 0.18);
+  --btn-bg: rgba(255, 255, 255, 0.10);
+  --btn-bg-hover: rgba(255, 255, 255, 0.18);
+  --ok: #4ec97a;
+  --error: #ff6b6b;
+  --warning-bg: rgba(255, 190, 80, 0.12);
+  --warning-border: rgba(255, 190, 80, 0.40);
+  --warning-text: #ffd591;
+  --focus-ring: rgba(91, 157, 255, 0.55);
+  --overlay-weak: rgba(255, 255, 255, 0.07);
+  --overlay-strong: rgba(255, 255, 255, 0.16);
+  --overlay-active: rgba(91, 157, 255, 0.22);
+  --overlay-active-text: #e8e8f0;
+  --card-shadow: none;
+
+  /* —— 危险语义色（深色字面值）—— */
+  --pet-danger-bg: rgba(255, 90, 90, 0.20);
+  --pet-danger-border: rgba(255, 90, 90, 0.45);
+  --pet-danger-text: #ffdede;
+}
+
+/* ============================================================
+ * 主题变量：米色（参考图暖亮色）
+ * ============================================================ */
+:root[data-theme="beige"] {
+  color-scheme: light;
+
+  /* —— 基础色板（C-THEME@1.5）—— */
+  --bg: #F3EFEB;
+  --bg-elev: #FFFFFF;
+  --bg-panel: #FFFFFF;
+  --border: #E0E0E0;
+  --text: #333333;
+  --text-dim: #666666;
+  --accent: #8C7A6B;
+  --surface-sunken: #F5F2ED;
+  --input-bg: #FFFFFF;
+  --input-border: #E0E0E0;
+  --btn-bg: #F5F2ED;
+  --btn-bg-hover: #ECE6E0;
+  --ok: #2E7D4F;
+  --error: #C0392B;
+  --warning-bg: #FBF3E3;
+  --warning-border: #E6D3AD;
+  --warning-text: #7A5A1E;
+  --focus-ring: rgba(140, 122, 107, 0.45);
+  --overlay-weak: rgba(140, 122, 107, 0.08);
+  --overlay-strong: rgba(140, 122, 107, 0.16);
+  /* 选中项/主按钮底色：加深以保证白色文字对比度 ≥4.5:1（原 #8C7A6B 对#FFF 仅 4.11） */
+  --overlay-active: #6E5A49;
+  --overlay-active-text: #FFFFFF;
+  --card-shadow: 0 2px 10px rgba(80, 60, 40, 0.08);
+
+  /* —— 危险语义色（米色字面值）—— */
+  --pet-danger-bg: rgba(192, 57, 43, 0.10);
+  --pet-danger-border: rgba(192, 57, 43, 0.40);
+  --pet-danger-text: #8C2318;
+}
+
+/* ============================================================
+ * 通用别名（供旧模块最小改动消费；var() 引用基础色，两主题下自动解析）
+ * 使用组合选择器确保在两套主题下均可用。
+ * ============================================================ */
+:root,
+:root[data-theme="dark"],
+:root[data-theme="beige"] {
+  /* 通用页签（settingsPanel.js）*/
+  --pet-panel-bg: var(--bg-elev);
+  --pet-panel-border: var(--border);
+  --pet-text: var(--text);
+  --pet-text-dim: var(--text-dim);
+  --pet-input-bg: var(--input-bg);
+  --pet-input-border: var(--input-border);
+  --pet-select-bg: var(--bg-elev);
+  --pet-item-hover: var(--overlay-weak);
+  --pet-item-active-bg: var(--overlay-active);
+  --pet-item-active-text: var(--overlay-active-text);
+  --pet-warning-bg: var(--warning-bg);
+  --pet-warning-text: var(--warning-text);
+
+  /* 大模型页签（llmTab.js）*/
+  --llm-border: var(--border);
+  --llm-input-bg: var(--input-bg);
+  --llm-btn-bg: var(--btn-bg);
+  --llm-btn-bg-hover: var(--btn-bg-hover);
+  --llm-focus: var(--focus-ring);
+  --llm-ok: var(--ok);
+  --llm-error: var(--error);
+
+  /* 番茄钟页签（pomodoroTab.js）*/
+  --pt-timer-bg: var(--surface-sunken);
+  --pt-btn-bg: var(--bg-elev);
+  --pt-btn-border: var(--border);
+  --pt-primary: var(--accent);
+  --pt-status: var(--text-dim);
+  --pt-error: var(--error);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  height: 100%;
+  background: var(--bg);
+  color: var(--text);
+  font-family: "Microsoft YaHei", "Segoe UI", system-ui, -apple-system, sans-serif;
+  font-size: 13px;
+  line-height: 1.5;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+body {
+  overflow-y: auto;
+}
+
+/* ============================================================
+ * 外壳：纵向 flex（header + layout）
+ * ============================================================ */
+.settings-shell {
+  max-width: 960px;
+  min-height: 100%;
+  margin: 0 auto;
+  padding: 20px 24px 32px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+/* 表头：左右两端对齐，保留底部分隔线 */
+.settings-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--border);
+}
+
+.settings-header__brand {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  min-width: 0;
+}
+
+.settings-header__title {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 600;
+  letter-spacing: 0.5px;
+  color: var(--text);
+}
+
+.settings-header__version {
+  color: var(--text-dim);
+  font-size: 12px;
+}
+
+.settings-header__tools {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+.settings-header__theme-hint {
+  color: var(--error);
+  font-size: 12px;
+}
+
+.settings-header__theme-hint[hidden] {
+  display: none;
+}
+
+/* 主题切换按钮组 */
+.settings-theme-toggle {
+  display: flex;
+  gap: 6px;
+}
+
+.settings-theme-btn {
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--btn-bg);
+  color: var(--text);
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+
+/* 图标按钮：SVG 尺寸固定、颜色随 currentColor 跟随主题 */
+.settings-theme-btn .theme-icon {
+  width: 17px;
+  height: 17px;
+  display: block;
+  fill: currentColor;
+  pointer-events: none;
+}
+
+.settings-theme-btn:hover {
+  background: var(--btn-bg-hover);
+}
+
+.settings-theme-btn.is-active {
+  background: var(--overlay-active);
+  border-color: var(--overlay-active);
+  color: var(--overlay-active-text);
+}
+
+/* ============================================================
+ * 布局：左侧导航 + 右侧内容区
+ * ============================================================ */
+.settings-layout {
+  display: flex;
+  gap: 20px;
+  align-items: flex-start;
+}
+
+.settings-sidebar {
+  flex: 0 0 180px;
+  position: sticky;
+  top: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.settings-nav-item {
+  width: 100%;
+  text-align: left;
+  padding: 10px 14px;
+  border: 1px solid transparent;
+  border-radius: 9px;
+  background: transparent;
+  color: var(--text);
+  font-size: 13px;
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease;
+}
+
+.settings-nav-item:hover {
+  background: var(--overlay-weak);
+}
+
+.settings-nav-item.is-active {
+  background: var(--overlay-active);
+  color: var(--overlay-active-text);
+}
+
+.settings-body {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.settings-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  background: var(--bg-elev);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 16px 18px;
+  box-shadow: var(--card-shadow);
+}
+
+.settings-panel[hidden] {
+  display: none;
+}
+
+/* 番茄钟 / 大模型 / 对话与记忆页签：卡片已提供内边距，仅保留正文色与微调间距 */
+#tab-pomodoro,
+#tab-llm,
+#tab-memory {
+  padding: 16px 18px;
+  color: var(--text);
+}
+
+/* ============================================================
+ * 页脚偏好区（C-SETTINGS-NAV@1）：启动提示 + 双击打开聊天输入框
+ * 普通文档流，允许换行；与内容区共用主题变量。
+ * ============================================================ */
+.settings-footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 20px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+  color: var(--text-dim);
+  font-size: 12px;
+}
+
+.settings-footer__item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+}
+
+.settings-footer__item input[type="checkbox"] {
+  width: 14px;
+  height: 14px;
+  margin: 0;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+/* 外壳不支持 ui prefs 时控件禁用：弱化视觉但不隐藏 */
+.settings-footer__item input[type="checkbox"]:disabled {
+  cursor: not-allowed;
+  opacity: 0.5;
+}
+
+.settings-footer__hint {
+  color: var(--error);
+  font-size: 12px;
+}
+
+.settings-footer__hint[hidden] {
+  display: none;
+}
+
+/* 「桌宠未就绪」提示条 */
+.settings-ready-banner {
+  padding: 10px 14px;
+  border-radius: 10px;
+  background: var(--warning-bg);
+  border: 1px solid var(--warning-border);
+  color: var(--warning-text);
+  font-size: 12px;
+}
+
+.settings-ready-banner[hidden] {
+  display: none;
+}
+
+/* 页签暂不可用提示 */
+.settings-panel__unavailable {
+  padding: 24px;
+  border-radius: 12px;
+  background: var(--bg-panel);
+  border: 1px dashed var(--border);
+  color: var(--text-dim);
+  text-align: center;
+}
+
+/* ============================================================
+ * 响应式：窗口变窄时收窄侧栏，内容区不重叠、可纵向滚动（R12.4）
+ * ============================================================ */
+@media (max-width: 720px) {
+  .settings-sidebar {
+    flex: 0 0 150px;
+  }
+}
+
+/* ============================================================
+ * 覆盖 ui/settingsPanel.js 的浮层样式 → 普通文档流区块（嵌入式）
+ * 使用 #tab-general 前缀提升特异性，压过运行时注入的 .pet-panel 规则。
+ * 卡片底色/描边/阴影/圆角/内边距统一由 .settings-panel 提供，故内嵌
+ * .pet-panel 改为透明背景、去掉自绘装饰，避免双重底色与双重内边距。
+ * ============================================================ */
+#tab-general .pet-panel {
+  position: static;
+  right: auto;
+  bottom: auto;
+  left: auto;
+  top: auto;
+  width: 100%;
+  max-width: none;
+  max-height: none;
+  overflow: visible;
+  border-radius: 0;
+  background: transparent;
+  border: none;
+  box-shadow: none;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  z-index: auto;
+  padding: 0;
+}
+
+/* 嵌入式模式下关闭面板标题栏的「拖动」光标（拖动逻辑已在 JS 中跳过） */
+#tab-general .pet-panel__header {
+  cursor: default;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--border);
+}
+
+/* 嵌入式模式隐藏「关闭」按钮（关闭窗口由系统标题栏负责） */
+#tab-general .pet-panel__close {
+  display: none;
+}
+
+/* 模型/实例列表在普通页面里可适当放宽高度 */
+#tab-general .pet-list {
+  max-height: 260px;
+}
+
+/* 桌宠未就绪：整块禁用交互并降透明度（R1.6/R4.3 降级） */
+#tab-general .pet-panel[data-ready="0"] {
+  pointer-events: none;
+  opacity: 0.55;
+}
+
+/* 隐藏嵌入式模式下遗留的悬浮齿轮（理论上不入文档，双保险） */
+#tab-general .pet-fab {
+  display: none !important;
+}
+
+/* 无障碍隐藏文本（图标按钮的可读名称） */
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+  border: 0;
+}
+/* ============================================================
+ * 「文字样式」页（原独立文字样式窗整合）：专属组件（tsa-*）
+ *  - 复用 settings 基础变量与 .settings-panel 卡片，不重定义主题；
+ *  - 类名统一 tsa- 前缀，与独立窗 textStyleWindow.css 的 ts-* 完全隔离。
+ * ============================================================ */
+.tsa-root {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.tsa-block {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.tsa-block + .tsa-block {
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
+
+.tsa-section-title {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-dim);
+}
+
+.tsa-field {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.tsa-field-label {
+  flex: 0 0 92px;
+  color: var(--text-dim);
+  font-size: 13px;
+}
+
+.tsa-input-color {
+  width: 46px;
+  height: 30px;
+  padding: 2px;
+  border: 1px solid var(--input-border);
+  border-radius: 7px;
+  background: var(--input-bg);
+  cursor: pointer;
+}
+
+.tsa-range {
+  flex: 1 1 auto;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.tsa-range-value {
+  flex: 0 0 58px;
+  text-align: right;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
+
+.tsa-select {
+  flex: 1 1 auto;
+  height: 30px;
+  padding: 0 10px;
+  border: 1px solid var(--input-border);
+  border-radius: 7px;
+  background: var(--input-bg);
+  color: var(--text);
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.tsa-select:focus,
+.tsa-input-color:focus,
+.tsa-range:focus,
+.tsa-btn:focus {
+  outline: none;
+  border-color: var(--focus-ring);
+  box-shadow: 0 0 0 2px var(--focus-ring);
+}
+
+.tsa-font-hint {
+  margin: 0;
+  font-size: 12px;
+  color: var(--text-dim);
+}
+
+.tsa-font-hint[hidden] {
+  display: none;
+}
+
+.tsa-preview {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 110px;
+  padding: 16px;
+  border-radius: 10px;
+  border: 1px dashed var(--border);
+  background: var(--surface-sunken);
+  overflow: hidden;
+}
+
+.tsa-preview-text {
+  max-width: 100%;
+  text-align: center;
+  white-space: pre-wrap;
+  word-break: break-word;
+  color: #ffffff;
+  font-family: "Microsoft YaHei", sans-serif;
+  font-size: 16px;
+  font-weight: 600;
+  line-height: 1.35;
+}
+
+.tsa-actions {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+.tsa-actions--stack {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
+}
+
+.tsa-btn {
+  height: 32px;
+  padding: 0 16px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--btn-bg);
+  color: var(--text);
+  font-size: 13px;
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+
+.tsa-btn:hover {
+  background: var(--btn-bg-hover);
+}
+
+.tsa-btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.tsa-btn--primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #ffffff;
+}
+
+.tsa-btn--primary:hover {
+  filter: brightness(1.05);
+}
+
+.tsa-btn[hidden] {
+  display: none;
+}
+
+
+.tsa-about-desc {
+  margin: 0;
+  color: var(--text-dim);
+  font-size: 13px;
+  line-height: 1.6;
+}
+
+.tsa-update-status {
+  min-height: 18px;
+  font-size: 12px;
+  color: var(--text-dim);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.tsa-update-status[data-state="ok"] {
+  color: var(--ok);
+}
+
+.tsa-update-status[data-state="error"] {
+  color: var(--error);
+}
+
+.tsa-status {
+  min-height: 18px;
+  font-size: 12px;
+  color: var(--text-dim);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.tsa-status[data-state="ok"] {
+  color: var(--ok);
+}
+
+.tsa-status[data-state="error"] {
+  color: var(--error);
+}

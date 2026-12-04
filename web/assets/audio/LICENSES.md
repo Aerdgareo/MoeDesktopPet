@@ -53,7 +53,7 @@
 
 - **文件名**：`web/assets/audio/thunder.wav`
 - **来源 URL**：无外部来源（项目内程序化生成；生成器 `scripts/generate-rain-audio.mjs`）
-- **作者**：DesktopPet 项目组（本项目自行合成）
+- **作者**：MoeDesktopPet 项目组（本项目自行合成）
 - **许可**：CC0-1.0
 - **许可文本**：CC0 1.0 Universal（公共领域贡献宣告）全文见
   <https://creativecommons.org/publicdomain/zero/1.0/legalcode.zh-Hans>；

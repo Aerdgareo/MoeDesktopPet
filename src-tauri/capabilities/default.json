@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "桌面宠物主窗口的默认能力集：允许核心 event/window API（自定义 IPC 命令不受 ACL 限制），并开放 dialog 插件权限（文件/文件夹选择器）。",
-  "windows": ["main"],
-  "permissions": ["core:default", "dialog:default"]
+  "description": "桌面宠物窗口能力集：主桌宠窗口（main）、独立设置窗口（settings）、聊天输入条窗口（chat-input）与文字样式窗口（text-style）；允许核心 event/window API（自定义 IPC 命令不受 ACL 限制），开放 dialog（文件/文件夹选择器、保存对话框）与 notification（番茄钟到点通知）插件权限。",
+  "windows": ["main", "settings", "chat-input", "text-style"],
+  "permissions": ["core:default", "dialog:default", "notification:default"]
 }

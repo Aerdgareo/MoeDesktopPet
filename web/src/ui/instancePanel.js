@@ -18,19 +18,46 @@
  *      [data-role="instance-status"]   提示行（class="pet-status"；说明"仅从窗口移除"）
  *  - 样式完全复用设置面板注入的 .pet-list* / .pet-btn--mini 等既有类，
  *    本文件**不注入**任何样式表。
+ *
+ * i18n（R14.2）：静态/动态文案均经 `general.instance.*` 消息表渲染；
+ * 语言变化时重建列表并重译状态行，避免英文界面残留中文。
  */
+
+import { t, applyI18n, onLanguageChange } from '../i18n/index.js';
+import './i18n.general.js';
 
 const DEFAULT_LIMIT = 6;
 /** 两段式移除的待命时长（毫秒）：超时未确认则复位为「移除」 */
 const ARM_TIMEOUT_MS = 3000;
 
-const TEXT_TITLE = '已显示模型';
-const TEXT_EMPTY = '尚未显示任何模型';
-const TEXT_REMOVE = '移除';
-const TEXT_CONFIRM_REMOVE = '确认移除';
-const TEXT_REMOVE_HINT = '仅从窗口移除，不删除模型文件';
-const TEXT_REMOVE_DONE = '已从窗口移除：';
-const TEXT_REMOVE_SUFFIX = '（不删除模型文件）';
+/** 内置中文回退（i18n 缺失 / 取词异常时使用） */
+const TEXT = Object.freeze({
+  title: '已显示模型',
+  empty: '尚未显示任何模型',
+  remove: '移除',
+  confirmRemove: '确认移除',
+  removeHint: '仅从窗口移除，不删除模型文件'
+});
+
+/**
+ * 防御式取词：`{name}` / `{index}` / `{error}` 插值，缺失时回退内置中文。
+ * @param {string} key
+ * @param {string} fallback
+ * @param {Record<string, string|number>} [params]
+ * @returns {string}
+ */
+function tr(key, fallback, params) {
+  try {
+    const value = t(key, params);
+    if (typeof value === 'string' && value && value !== key) return value;
+  } catch (_) {
+    /* i18n 核心异常时回退内置文案 */
+  }
+  if (!params || typeof params !== 'object') return fallback;
+  return fallback.replace(/\{(\w+)\}/g, (whole, name) => (
+    Object.prototype.hasOwnProperty.call(params, name) ? String(params[name]) : whole
+  ));
+}
 
 /**
  * @typedef {Object} InstanceView
@@ -136,19 +163,23 @@ export function createInstancePanel(deps) {
   const root = el('div', 'pet-section pet-instance-section');
   root.dataset.role = 'instance-section';
   // 根元素提示：整块语义即「仅影响窗口内显示」
-  root.title = TEXT_REMOVE_HINT;
+  root.title = tr('general.instance.removeHint', TEXT.removeHint);
+  root.setAttribute('data-i18n-title', 'general.instance.removeHint');
 
   const titleRow = el('div', 'pet-row');
-  titleRow.appendChild(el('span', 'pet-label', TEXT_TITLE));
+  const titleEl = el('span', 'pet-label', tr('general.instance.title', TEXT.title));
+  titleEl.setAttribute('data-i18n', 'general.instance.title');
+  titleRow.appendChild(titleEl);
   const countEl = el('span', 'pet-value', '0/' + DEFAULT_LIMIT);
   countEl.dataset.role = 'instance-count';
-  countEl.title = '当前显示数量 / 上限';
+  countEl.title = tr('general.instance.countTitle', '当前显示数量 / 上限');
+  countEl.setAttribute('data-i18n-title', 'general.instance.countTitle');
   titleRow.appendChild(countEl);
 
   const listEl = el('div', 'pet-list');
   listEl.dataset.role = 'instance-list';
 
-  const statusEl = el('div', 'pet-status', TEXT_REMOVE_HINT);
+  const statusEl = el('div', 'pet-status', tr('general.instance.removeHint', TEXT.removeHint));
   statusEl.dataset.role = 'instance-status';
 
   root.appendChild(titleRow);
@@ -165,15 +196,32 @@ export function createInstancePanel(deps) {
   let destroyed = false;
   /** 每次渲染挂出的 3s 复位定时器；重建列表或销毁时统一清理，避免闭包泄漏 */
   const armTimers = new Set();
+  /** 最近一次状态行的 i18n key（语言变化时重译；动态原文为 null） */
+  let lastStatusKey = null;
+  let lastStatusParams = null;
 
   function clearArmTimers() {
     armTimers.forEach((timer) => clearTimeout(timer));
     armTimers.clear();
   }
 
-  /** 输出提示到本区块状态行（不改动宿主面板状态） */
+  /** 输出提示到本区块状态行（动态原文，语言变化时保持） */
   function setStatus(message) {
-    statusEl.textContent = message == null || message === '' ? TEXT_REMOVE_HINT : String(message);
+    lastStatusKey = null;
+    lastStatusParams = null;
+    statusEl.textContent = message == null || message === '' ? tr('general.instance.removeHint', TEXT.removeHint) : String(message);
+  }
+
+  /**
+   * 以 i18n key 输出提示（语言变化时自动重译）。
+   * @param {string} key
+   * @param {string} fallback
+   * @param {Record<string, string|number>} [params]
+   */
+  function setStatusKey(key, fallback, params) {
+    lastStatusKey = key;
+    lastStatusParams = params || null;
+    statusEl.textContent = tr(key, fallback, params);
   }
 
   /** 按当前列表与上限刷新计数显示 */
@@ -220,7 +268,7 @@ export function createInstancePanel(deps) {
         ret.catch((err) => {
           console.warn('[instancePanel] onRemove 回调失败:', err);
           button.disabled = false;
-          setStatus('移除失败：' + toErrorMessage(err));
+          setStatusKey('general.instance.removeFailed', '移除失败：{error}', { error: toErrorMessage(err) });
         });
       } else {
         button.disabled = false;
@@ -228,7 +276,7 @@ export function createInstancePanel(deps) {
     } catch (err) {
       console.warn('[instancePanel] onRemove 回调失败:', err);
       button.disabled = false;
-      setStatus('移除失败：' + toErrorMessage(err));
+      setStatusKey('general.instance.removeFailed', '移除失败：{error}', { error: toErrorMessage(err) });
     }
   }
 
@@ -241,7 +289,7 @@ export function createInstancePanel(deps) {
 
     currentActiveId = id;
     render();
-    setStatus('已切换到：' + nameOf(id));
+    setStatusKey('general.instance.switched', '已切换到：{name}', { name: nameOf(id) });
     emitSelect(id);
   }
 
@@ -254,11 +302,11 @@ export function createInstancePanel(deps) {
    * @returns {HTMLButtonElement}
    */
   function createRemoveButton(inst) {
-    const btn = el('button', 'pet-btn pet-btn--danger pet-btn--mini', TEXT_REMOVE);
+    const btn = el('button', 'pet-btn pet-btn--danger pet-btn--mini', tr('general.instance.remove', TEXT.remove));
     btn.type = 'button';
     btn.dataset.role = 'instance-remove';
     btn.dataset.instanceId = inst.id;
-    btn.title = '仅从窗口移除「' + inst.name + '」（不删除模型文件）';
+    btn.title = tr('general.instance.removeTitle', '仅从窗口移除「{name}」（不删除模型文件）', { name: inst.name });
 
     let armed = false;
     let timer = 0;
@@ -270,7 +318,7 @@ export function createInstancePanel(deps) {
         armTimers.delete(timer);
         timer = 0;
       }
-      btn.textContent = TEXT_REMOVE;
+      btn.textContent = tr('general.instance.remove', TEXT.remove);
       btn.classList.remove('is-armed');
     }
 
@@ -281,7 +329,7 @@ export function createInstancePanel(deps) {
 
       if (!armed) {
         armed = true;
-        btn.textContent = TEXT_CONFIRM_REMOVE;
+        btn.textContent = tr('general.instance.confirmRemove', TEXT.confirmRemove);
         btn.classList.add('is-armed');
         if (timer) clearTimeout(timer);
         timer = setTimeout(() => {
@@ -295,7 +343,7 @@ export function createInstancePanel(deps) {
 
       reset();
       btn.disabled = true;
-      setStatus(TEXT_REMOVE_DONE + inst.name + TEXT_REMOVE_SUFFIX);
+      setStatusKey('general.instance.removeDone', '已从窗口移除：{name}（不删除模型文件）', { name: inst.name });
       emitRemove(inst.id, btn);
     });
 
@@ -314,7 +362,7 @@ export function createInstancePanel(deps) {
     listEl.textContent = '';
 
     if (!currentList.length) {
-      listEl.appendChild(el('div', 'pet-list__empty', TEXT_EMPTY));
+      listEl.appendChild(el('div', 'pet-list__empty', tr('general.instance.empty', TEXT.empty)));
       return;
     }
 
@@ -325,7 +373,7 @@ export function createInstancePanel(deps) {
       item.type = 'button';
       item.dataset.role = 'instance-item';
       item.dataset.instanceId = inst.id;
-      item.title = inst.name + '（模型' + (index + 1) + '）\n点击切换到此模型';
+      item.title = tr('general.instance.itemTitle', '{name}（模型 {index}）\n点击切换到此模型', { name: inst.name, index: index + 1 });
 
       // 契约文本：`${index+1}. ${name}`（序号从 1 开始）
       item.appendChild(el('span', 'pet-list__name', (index + 1) + '. ' + inst.name));
@@ -383,12 +431,42 @@ export function createInstancePanel(deps) {
   function destroy() {
     if (destroyed) return;
     destroyed = true;
+    if (typeof unsubscribeLanguage === 'function') {
+      try {
+        unsubscribeLanguage();
+      } catch (err) {
+        console.warn('[instancePanel] 取消语言订阅失败:', err);
+      }
+      unsubscribeLanguage = null;
+    }
     clearArmTimers();
     currentList = [];
     currentActiveId = null;
     listEl.textContent = '';
     if (root.parentNode) root.parentNode.removeChild(root);
     else if (typeof root.remove === 'function') root.remove();
+  }
+
+  // ---------------- i18n 订阅 ----------------
+
+  /** 语言变化：重译标题/tooltip/状态行并重建列表（按钮文案随语言变化） */
+  function refreshLocalized() {
+    if (destroyed) return;
+    root.title = tr('general.instance.removeHint', TEXT.removeHint);
+    countEl.title = tr('general.instance.countTitle', '当前显示数量 / 上限');
+    applyI18n(root);
+    render();
+    if (lastStatusKey) {
+      statusEl.textContent = tr(lastStatusKey, statusEl.textContent, lastStatusParams || undefined);
+    }
+  }
+
+  let unsubscribeLanguage = null;
+  try {
+    unsubscribeLanguage = onLanguageChange(() => refreshLocalized());
+  } catch (err) {
+    console.warn('[instancePanel] 订阅语言变化失败:', err);
+    unsubscribeLanguage = null;
   }
 
   // ---------------- 初始渲染 ----------------

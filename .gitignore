@@ -14,3 +14,6 @@ web/vendor/live2dcubismcore.min.js
 # 本地备份与本机构建产物
 _models_backup/
 dist/
+# build logs & verification evidence
+*.log
+.resultverify/

@@ -24,15 +24,43 @@ use serde_json::Value as JsonValue;
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use tauri::{
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    AppHandle, Emitter, Manager, WebviewWindow, WebviewWindowBuilder, WindowEvent,
+    AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
+    WindowEvent,
 };
 use tauri_plugin_dialog::DialogExt;
 
+mod chat;
+mod export;
+mod external;
+mod fonts;
+mod llm;
+mod memory;
+mod pomodoro;
+mod ui;
+mod update;
+
+use pomodoro::{PomodoroEngine, DEFAULT_BREAK_MINUTES, DEFAULT_WORK_MINUTES};
+
 /// 主窗口 label；窗口命令、托盘与能力集均以它为目标（见 `capabilities/default.json`）。
 const MAIN_WINDOW_LABEL: &str = "main";
+
+/// 独立设置窗口 label（单例；`capabilities/default.json` 已授权）。
+const SETTINGS_WINDOW_LABEL: &str = "settings";
+
+/// 设置窗口初始尺寸 / 最小尺寸（逻辑像素，与 `C-SETTINGS-WINDOW-SHELL@1` 一致）。
+const SETTINGS_WINDOW_WIDTH: f64 = 920.0;
+const SETTINGS_WINDOW_HEIGHT: f64 = 700.0;
+const SETTINGS_WINDOW_MIN_WIDTH: f64 = 640.0;
+const SETTINGS_WINDOW_MIN_HEIGHT: f64 = 480.0;
+
+/// 设置命令事件：设置窗口 → 主桌宠窗口（经后端中转，`C-WINDOW-BUS@1`）。
+const EVENT_SETTINGS_CMD: &str = "pet-settings-cmd";
+/// PetState 变化事件：后端缓存 → 设置窗口。
+const EVENT_PET_STATE_CHANGED: &str = "pet-state-changed";
 
 /// 窗口初始尺寸（逻辑像素，与 `tauri.conf.json` 的 `app.windows[]` 保持一致）。
 const PET_WINDOW_WIDTH: f64 = 420.0;
@@ -324,7 +352,9 @@ fn remove_root(roots: &mut Vec<ExternalDir>, key: &str) -> bool {
 /// 契约（`C-CONFIG@1`）：文件缺失 / 无法读取 / JSON 解析失败 / 顶层不是对象时，
 /// 统一返回空对象 `{}`，**绝不 panic、绝不向调用者抛错**。
 /// 其它未知键原样保留，供向前兼容使用。
-fn load_config_doc(app: &AppHandle) -> JsonValue {
+///
+/// 供 `llm` 模块复用（LLM 配置同样遵循 RMW 语义）。
+pub(crate) fn load_config_doc(app: &AppHandle) -> JsonValue {
     let path = match config_path(app) {
         Ok(p) => p,
         Err(_) => return JsonValue::Object(serde_json::Map::new()),
@@ -341,13 +371,169 @@ fn load_config_doc(app: &AppHandle) -> JsonValue {
 }
 
 /// 写回完整配置文档（read-modify-write 的落点）：确保父目录存在，pretty 化写出。
-fn save_config_doc(app: &AppHandle, doc: &JsonValue) -> Result<(), String> {
+///
+/// 供 `llm` 模块复用；失败只返回错误文本（不含 `llm.apiKey`）。
+pub(crate) fn save_config_doc(app: &AppHandle, doc: &JsonValue) -> Result<(), String> {
     let path = config_path(app)?;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("创建配置目录失败: {e}"))?;
     }
     let text = serde_json::to_string_pretty(doc).map_err(|e| format!("序列化配置失败: {e}"))?;
     fs::write(&path, text).map_err(|e| format!("写入配置失败: {e}"))
+}
+
+// ---------------------------------------------------------------------------
+// 主题偏好（契约 C-THEME@1：config.json 顶层 `theme`）
+// ---------------------------------------------------------------------------
+//
+// * 读：缺失 / 非字符串 / 非法值 / 读取失败 → `"dark"`，且**不写盘**
+//   （读取兜底不得插入 `theme` 键，见 C-THEME@1.1）；
+// * 写：白名单 `"dark" | "beige"`，read-modify-write 只覆盖顶层 `theme`，
+//   保留 `llm` / `pomodoro` / `externalModels` / `importRoot` 及所有未知键。
+//
+// 这里不直接复用 [`load_config_doc`]：它在 JSON 损坏时静默返回 `{}`，随后
+// 写回会把用户其它键（含 `llm.apiKey`）清空。故写入路径在解析失败时返回
+// 错误并放弃写入，保证损坏文件不被破坏。
+
+/// 暗色主题：默认值，也是所有读取异常/非法值的兜底值。
+const THEME_DARK: &str = "dark";
+/// 米色（亮色）主题。
+const THEME_BEIGE: &str = "beige";
+
+/// 主题白名单校验（区分大小写，仅 `"dark"` / `"beige"`）。
+fn is_valid_theme(theme: &str) -> bool {
+    theme == THEME_DARK || theme == THEME_BEIGE
+}
+
+/// 从配置文档读取主题：仅白名单值有效，其余（含非字符串）一律回退 [`THEME_DARK`]。
+fn theme_from_doc(doc: &JsonValue) -> &'static str {
+    if doc.get("theme").and_then(JsonValue::as_str) == Some(THEME_BEIGE) {
+        THEME_BEIGE
+    } else {
+        THEME_DARK
+    }
+}
+
+/// 读取配置文件中的主题；文件缺失 / 损坏 / 非法值 → `"dark"`。
+///
+/// 只读语义：**绝不**因兜底而改写文件。
+fn read_theme_at(path: &Path) -> &'static str {
+    match fs::read_to_string(path) {
+        Ok(raw) => serde_json::from_str::<JsonValue>(&raw)
+            .map(|doc| theme_from_doc(&doc))
+            .unwrap_or(THEME_DARK),
+        Err(_) => THEME_DARK,
+    }
+}
+
+/// RMW 写入主题：读取整份文档 → 只设置顶层 `theme` → 写回整份文档。
+///
+/// * 非法主题 → `Ok(false)`，不读不写；
+/// * 文件缺失 → 视为空对象（等价新建 `{"theme": ...}`）；
+/// * 文件损坏 / 顶层非对象 / 读写失败 → `Err(脱敏消息)`，且**不覆盖原文件**。
+fn write_theme_at(path: &Path, theme: &str) -> Result<bool, String> {
+    if !is_valid_theme(theme) {
+        return Ok(false);
+    }
+
+    let mut doc = match fs::read_to_string(path) {
+        Ok(raw) => match serde_json::from_str::<JsonValue>(&raw) {
+            Ok(v) if v.is_object() => v,
+            Ok(_) => return Err("配置文件顶层不是对象，已取消写入".to_string()),
+            Err(_) => return Err("配置文件无法解析，已取消写入".to_string()),
+        },
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            JsonValue::Object(serde_json::Map::new())
+        }
+        Err(_) => return Err("读取配置文件失败，已取消写入".to_string()),
+    };
+
+    // 只改自己的键：`llm` / `pomodoro` / `externalModels` / `importRoot` 与未知键原样保留。
+    if let Some(obj) = doc.as_object_mut() {
+        obj.insert("theme".to_string(), JsonValue::String(theme.to_string()));
+    }
+
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|_| "创建配置目录失败".to_string())?;
+        }
+    }
+    let text = serde_json::to_string_pretty(&doc).map_err(|_| "序列化配置失败".to_string())?;
+    fs::write(path, text).map_err(|_| "写入配置文件失败".to_string())?;
+    Ok(true)
+}
+
+/// 读取设置窗口主题（`invoke('get_app_theme')`）→ `"dark"` | `"beige"`。
+///
+/// 缺失 / 非法 / 读失败一律 `"dark"`，且不写盘（C-THEME@1.2）。
+#[tauri::command]
+fn get_app_theme(app: AppHandle) -> String {
+    match config_path(&app) {
+        Ok(path) => read_theme_at(&path).to_string(),
+        Err(_) => THEME_DARK.to_string(),
+    }
+}
+
+/// 设置窗口主题（`invoke('set_app_theme', { theme })`）。
+///
+/// 非法值 → `Ok(false)` 且不写盘；写成功 → `Ok(true)`；写失败 → `Err(脱敏消息)`。
+#[tauri::command]
+fn set_app_theme(app: AppHandle, theme: String) -> Result<bool, String> {
+    if !is_valid_theme(&theme) {
+        return Ok(false);
+    }
+    let path = config_path(&app)?;
+    write_theme_at(&path, &theme)
+}
+
+// ---------------------------------------------------------------------------
+// 番茄钟 / 大模型配置（契约 C-CONFIG@2：向后兼容扩展 C-CONFIG@1）
+// ---------------------------------------------------------------------------
+//
+// 两个新增节都遵循同一 RMW 语义：读整份 doc → 只替换目标节 → 写回整份 doc。
+// 因此老 config.json（无 pomodoro / llm）无需迁移；既有 externalModels / importRoot
+// 与未知键永远不会因这两个节的写入而丢失。
+
+/// 读取番茄钟时长配置（`config.json.pomodoro`）。
+///
+/// 缺失 / 非法值（非整数、越界）→ 回退默认 `{25, 5}`；不因缺失而清空其它键。
+pub(crate) fn read_pomodoro_config(app: &AppHandle) -> (i64, i64) {
+    let doc = load_config_doc(app);
+    let section = doc.get("pomodoro");
+    let work_minutes = section
+        .and_then(|s| s.get("workMinutes"))
+        .and_then(JsonValue::as_i64)
+        .filter(|v| (1..=180).contains(v))
+        .unwrap_or(DEFAULT_WORK_MINUTES);
+    let break_minutes = section
+        .and_then(|s| s.get("breakMinutes"))
+        .and_then(JsonValue::as_i64)
+        .filter(|v| (1..=60).contains(v))
+        .unwrap_or(DEFAULT_BREAK_MINUTES);
+    (work_minutes, break_minutes)
+}
+
+/// 写入番茄钟时长配置（RMW：仅替换 `pomodoro` 节，其余键原样保留）。
+///
+/// 调用方（`pomodoro::set_pomodoro_config`）已完成范围校验，此处再做防御性钳制。
+pub(crate) fn write_pomodoro_config(
+    app: &AppHandle,
+    work_minutes: i64,
+    break_minutes: i64,
+) -> Result<(), String> {
+    let mut doc = load_config_doc(app);
+    if !doc.is_object() {
+        doc = JsonValue::Object(serde_json::Map::new());
+    }
+    let work = work_minutes.clamp(1, 180);
+    let brk = break_minutes.clamp(1, 60);
+    if let Some(obj) = doc.as_object_mut() {
+        obj.insert(
+            "pomodoro".to_string(),
+            serde_json::json!({ "workMinutes": work, "breakMinutes": brk }),
+        );
+    }
+    save_config_doc(app, &doc)
 }
 
 /// 读取外部地址列表（RMW 读取；文件缺失 / 损坏 → 空列表，绝不抛错）。
@@ -1083,6 +1269,224 @@ fn delete_model(app: AppHandle, id_or_path: String) -> Result<bool, String> {
 }
 
 // ---------------------------------------------------------------------------
+// 独立设置窗口（契约 C-SETTINGS-WINDOW-SHELL@1）
+// ---------------------------------------------------------------------------
+
+/// 后端跨窗口状态：PetState 缓存 + 设置窗口创建锁（单例，防并发重复创建）。
+#[derive(Default)]
+struct WindowBusState {
+    pet_state: Mutex<Option<JsonValue>>,
+    settings_create_lock: Mutex<()>,
+    /// 聊天输入条窗口创建锁（单例，防并发重复创建；见 `chat::open_chat_input_window`）。
+    chat_create_lock: Mutex<()>,
+    /// 文字样式窗口创建锁（单例，防并发重复创建；见 `ui::open_text_style_window`）。
+    text_style_create_lock: Mutex<()>,
+}
+
+/// 创建或聚焦设置窗口（单例）。
+///
+/// * 已存在 → `show()` + `unminimize()` + `set_focus()`；
+/// * 不存在 → 按 `C-SETTINGS-WINDOW-SHELL@1` 属性创建并聚焦。
+///
+/// 失败只返回可读错误（日志不含任何密钥）。
+fn create_or_focus_settings_window(app: &AppHandle) -> Result<bool, String> {
+    if let Some(window) = app.get_webview_window(SETTINGS_WINDOW_LABEL) {
+        let _ = window.show();
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+        return Ok(true);
+    }
+
+    WebviewWindowBuilder::new(
+        app,
+        SETTINGS_WINDOW_LABEL,
+        WebviewUrl::App("settings.html".into()),
+    )
+    .title("MoeDesktopPet - 设置")
+    .inner_size(SETTINGS_WINDOW_WIDTH, SETTINGS_WINDOW_HEIGHT)
+    .min_inner_size(SETTINGS_WINDOW_MIN_WIDTH, SETTINGS_WINDOW_MIN_HEIGHT)
+    // 普通应用窗口：非透明、含系统标题栏、可缩放、默认非置顶、任务栏可见
+    .transparent(false)
+    .decorations(true)
+    .resizable(true)
+    .always_on_top(false)
+    .skip_taskbar(false)
+    .center()
+    .build()
+    .map_err(|e| format!("创建设置窗口失败: {e}"))?;
+
+    if let Some(window) = app.get_webview_window(SETTINGS_WINDOW_LABEL) {
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+    Ok(true)
+}
+
+/// 打开独立设置窗口；已存在则聚焦（单例）。前端 `invoke('open_settings_window')`。
+///
+/// # 为什么必须异步 + `spawn_blocking`
+///
+/// `WebviewWindowBuilder::build()` 创建 WebView2 时需要主线程消息泵来推进窗口/控件
+/// 初始化。若在同步 command 中直接于主线程内调用 `build()`，主线程被本次 IPC 处理
+/// 占用、无法处理自身的窗口创建消息，形成自锁：命令长时间不返回、设置窗口 WebView
+/// 停在 `about:blank`，并且此后所有 IPC 命令一并挂起。
+///
+/// 因此把「取锁 + 创建/聚焦」整体调度到 blocking 线程池执行，让主线程在等待期间
+/// 保持空闲以处理 WebView2 消息。`spawn_blocking` 的任务不会被异步取消，
+/// 可安全承载阻塞式窗口创建。
+#[tauri::command]
+async fn open_settings_window(app: AppHandle) -> Result<bool, String> {
+    let app_for_task = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let bus = app_for_task.state::<WindowBusState>();
+        let _guard = bus
+            .settings_create_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        create_or_focus_settings_window(&app_for_task)
+    })
+    .await
+    .map_err(|e| format!("创建设置窗口任务失败: {e}"))?
+}
+
+/// 关闭设置窗口（不存在时幂等成功）。前端 `invoke('close_settings_window')`。
+///
+/// 只关闭设置窗口，不影响主桌宠窗口与后端番茄钟计时（R1.7 / R2.5）。
+#[tauri::command]
+fn close_settings_window(app: AppHandle) -> Result<bool, String> {
+    if let Some(window) = app.get_webview_window(SETTINGS_WINDOW_LABEL) {
+        window
+            .close()
+            .map_err(|e| format!("关闭设置窗口失败: {e}"))?;
+    }
+    Ok(true)
+}
+
+/// 设置窗「左键单击」切换动作（纯决策，便于单测）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SettingsToggleAction {
+    /// 窗口存在且可见 → 关闭。
+    Close,
+    /// 窗口存在但不可见（隐藏 / 最小化）→ 显示并聚焦。
+    Show,
+    /// 窗口不存在 → 创建。
+    Create,
+}
+
+/// 根据窗口「是否存在 / 是否可见」决定托盘左键切换动作（纯函数，无副作用）。
+fn decide_settings_toggle(exists: bool, visible: bool) -> SettingsToggleAction {
+    if exists {
+        if visible {
+            SettingsToggleAction::Close
+        } else {
+            SettingsToggleAction::Show
+        }
+    } else {
+        SettingsToggleAction::Create
+    }
+}
+
+/// 托盘左键单击：切换（toggle）设置窗口。
+///
+/// * 已存在且可见 → 关闭；
+/// * 已存在但不可见（隐藏 / 最小化）→ 显示并聚焦；
+/// * 不存在 → 创建（复用 [`create_or_focus_settings_window`] 单例逻辑）。
+///
+/// # 线程模型
+/// 必须在 blocking 线程池中调用：`WebviewWindowBuilder::build()` 依赖主线程消息泵，
+/// 若在同步路径中于主线程直接 `build()` 会自锁；调用方负责持有
+/// `WindowBusState::settings_create_lock` 串行化（与 `open_settings_window` 一致）。
+///
+/// 返回语义：`Ok(true)` 表示操作后设置窗可见；`Ok(false)` 表示操作后不可见（已关闭）。
+fn toggle_settings_window(app: &AppHandle) -> Result<bool, String> {
+    let existing = app.get_webview_window(SETTINGS_WINDOW_LABEL);
+    let (exists, visible) = match existing.as_ref() {
+        Some(window) => (true, window.is_visible().unwrap_or(false)),
+        None => (false, false),
+    };
+
+    match decide_settings_toggle(exists, visible) {
+        SettingsToggleAction::Close => {
+            if let Some(window) = existing {
+                window
+                    .close()
+                    .map_err(|e| format!("关闭设置窗口失败: {e}"))?;
+            }
+            Ok(false)
+        }
+        SettingsToggleAction::Show => {
+            if let Some(window) = existing {
+                let _ = window.show();
+                let _ = window.unminimize();
+                let _ = window.set_focus();
+            }
+            Ok(true)
+        }
+        SettingsToggleAction::Create => create_or_focus_settings_window(app),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 窗口命令总线 + PetState 缓存（契约 C-WINDOW-BUS@1）
+// ---------------------------------------------------------------------------
+
+/// 设置窗口 → 主窗口 下发命令（异步 fire-and-forget，经后端中转）。
+///
+/// 前端调用：`invoke('settings_command', { type, payload })`。
+/// 主窗口不存在时丢弃命令（设置窗口据 `ready=false` 禁用控制）。
+#[tauri::command]
+fn settings_command(
+    app: AppHandle,
+    r#type: String,
+    payload: Option<JsonValue>,
+) -> Result<(), String> {
+    let command_type = r#type.trim().to_string();
+    if command_type.is_empty() {
+        return Ok(());
+    }
+    if app.get_webview_window(MAIN_WINDOW_LABEL).is_none() {
+        return Ok(());
+    }
+    let message = serde_json::json!({
+        "type": command_type,
+        "payload": payload.unwrap_or_else(|| serde_json::json!({})),
+    });
+    // 下发失败不影响设置窗口（fire-and-forget）
+    let _ = app.emit_to(MAIN_WINDOW_LABEL, EVENT_SETTINGS_CMD, message);
+    Ok(())
+}
+
+/// 主窗口 → 后端 上报 PetState 快照；缓存并转发给设置窗口。
+///
+/// 前端调用：`invoke('report_pet_state', { state })`。
+#[tauri::command]
+fn report_pet_state(
+    app: AppHandle,
+    bus: State<'_, WindowBusState>,
+    state: JsonValue,
+) -> Result<(), String> {
+    if !state.is_object() {
+        return Err("PetState 必须为对象".to_string());
+    }
+    *bus.pet_state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(state.clone());
+    let _ = app.emit_to(SETTINGS_WINDOW_LABEL, EVENT_PET_STATE_CHANGED, state);
+    Ok(())
+}
+
+/// 读取后端缓存的 PetState 快照；未上报过 → `null`。
+///
+/// 前端调用：`invoke('get_pet_state')`。
+#[tauri::command]
+fn get_pet_state(bus: State<'_, WindowBusState>) -> Option<JsonValue> {
+    bus.pet_state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
+}
+
+// ---------------------------------------------------------------------------
 // 窗口 / 托盘装配
 // ---------------------------------------------------------------------------
 
@@ -1104,7 +1508,7 @@ fn ensure_main_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
         MAIN_WINDOW_LABEL,
         tauri::WebviewUrl::App("index.html".into()),
     )
-    .title("DesktopPet")
+    .title("MoeDesktopPet")
     .inner_size(PET_WINDOW_WIDTH, PET_WINDOW_HEIGHT)
     .transparent(true)
     .decorations(false)
@@ -1115,15 +1519,19 @@ fn ensure_main_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
     .build()
 }
 
-/// 构建系统托盘：显示桌宠 / 切换置顶 / 退出。
+/// 构建系统托盘：显示桌宠 / 设置 / 切换置顶 / 退出。
 fn build_tray(app: &AppHandle) -> tauri::Result<()> {
     let show_item = MenuItem::with_id(app, "show", "显示桌宠", true, None::<&str>)?;
+    let settings_item = MenuItem::with_id(app, "settings", "设置", true, None::<&str>)?;
     let toggle_top_item = MenuItem::with_id(app, "toggle_top", "切换置顶", true, None::<&str>)?;
     let quit_item = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&show_item, &toggle_top_item, &quit_item])?;
+    let menu = Menu::with_items(
+        app,
+        &[&show_item, &settings_item, &toggle_top_item, &quit_item],
+    )?;
 
     let mut builder = TrayIconBuilder::with_id("main-tray")
-        .tooltip("DesktopPet")
+        .tooltip("MoeDesktopPet")
         .menu(&menu)
         // 左键单击直接显示窗口，右键才弹出菜单。
         .show_menu_on_left_click(false)
@@ -1133,6 +1541,22 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
                     let _ = window.show();
                     let _ = window.set_focus();
                 }
+            }
+            "settings" => {
+                // 托盘「设置」与齿轮入口共用同一创建/聚焦逻辑（单例）。
+                // 托盘事件本身在主线程回调，不能同步 `build()`（会自锁），
+                // 故同样调度到 blocking 线程池执行。
+                let app = app.clone();
+                let _ = tauri::async_runtime::spawn_blocking(move || {
+                    let bus = app.state::<WindowBusState>();
+                    let _guard = bus
+                        .settings_create_lock
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if let Err(err) = create_or_focus_settings_window(&app) {
+                        eprintln!("[settings] 打开设置窗口失败: {err}");
+                    }
+                });
             }
             "toggle_top" => {
                 if let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) {
@@ -1145,17 +1569,28 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
             _ => {}
         })
         .on_tray_icon_event(|tray, event| {
+            // 左键单击（沿用既有惯例：button_state 取 Up 触发一次）→ 切换设置窗口：
+            // 已存在且可见则关闭，否则打开 / 显示（复用单例创建逻辑）。
+            // 右键仍走默认菜单（上方 `.show_menu_on_left_click(false)`，保持不变）。
             if let TrayIconEvent::Click {
                 button: MouseButton::Left,
                 button_state: MouseButtonState::Up,
                 ..
             } = event
             {
-                let app = tray.app_handle();
-                if let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) {
-                    let _ = window.show();
-                    let _ = window.set_focus();
-                }
+                let app = tray.app_handle().clone();
+                // 托盘事件在主线程回调，`WebviewWindowBuilder::build()` 不能同步调用
+                // （会自锁）；调度到 blocking 线程池，并以 `settings_create_lock` 串行化。
+                let _ = tauri::async_runtime::spawn_blocking(move || {
+                    let bus = app.state::<WindowBusState>();
+                    let _guard = bus
+                        .settings_create_lock
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if let Err(err) = toggle_settings_window(&app) {
+                        eprintln!("[settings] 托盘左键切换设置窗口失败: {err}");
+                    }
+                });
             }
         });
 
@@ -1178,9 +1613,22 @@ pub fn run() {
     tauri::Builder::default()
         // 原生文件 / 目录选择对话框（import_model / pick_external_models_dir）
         .plugin(tauri_plugin_dialog::init())
+        // 系统通知（番茄钟到点提醒，C-POMODORO-NOTIFY@1）
+        .plugin(tauri_plugin_notification::init())
         .setup(|app| {
             let handle = app.handle().clone();
             let _window = ensure_main_window(&handle)?;
+
+            // 后端跨窗口状态：PetState 缓存 + 设置窗口创建锁
+            app.manage(WindowBusState::default());
+
+            // 番茄钟引擎：启动时从 config.json 读取时长；运行态不持久化（R2.4 / 重启回 idle）
+            let (work_minutes, break_minutes) = read_pomodoro_config(&handle);
+            let engine = PomodoroEngine::new(work_minutes, break_minutes);
+            app.manage(engine.clone());
+            // 后台 tick 线程生命周期独立于任何窗口（关窗后继续计时）
+            pomodoro::spawn_ticker(handle.clone(), engine);
+
             build_tray(&handle)?;
             Ok(())
         })
@@ -1213,10 +1661,63 @@ pub fn run() {
             clear_import_root,
             // 导入 / 删除模型（模型库根 = importRoot ?? exe 同级 models/）
             import_model,
-            delete_model
+            delete_model,
+            // 独立设置窗口（C-SETTINGS-WINDOW-SHELL@1）
+            open_settings_window,
+            close_settings_window,
+            // 窗口命令总线 + PetState 缓存（C-WINDOW-BUS@1）
+            settings_command,
+            report_pet_state,
+            get_pet_state,
+            // 番茄钟（C-POMODORO@1）
+            pomodoro::get_pomodoro_state,
+            pomodoro::get_pomodoro_config,
+            pomodoro::set_pomodoro_config,
+            pomodoro::pomodoro_start,
+            pomodoro::pomodoro_pause,
+            pomodoro::pomodoro_reset,
+            // 大模型代理（C-LLM@1）
+            llm::get_llm_config,
+            llm::set_llm_config,
+            llm::llm_chat,
+            // 大模型模型列表（C-LLM@2）
+            llm::list_llm_models,
+            // 主题偏好（C-THEME@1）：config.json 顶层 theme（RMW）
+            get_app_theme,
+            set_app_theme,
+            // 聊天：角色设定/气泡样式（C-CHAT-PREFS@1）、输入条窗口（C-CHAT-WINDOW@1）、
+            // 聊天事件总线（C-CHAT-BUS@1）
+            chat::get_chat_prefs,
+            chat::set_chat_prefs,
+            chat::send_chat_input,
+            chat::report_chat_result,
+            chat::report_chat_log,
+            chat::open_chat_input_window,
+            chat::close_chat_input_window,
+            // UI 偏好 / 真实版本 / 系统字体 / 聊天导出 / 文字样式窗
+            // （C-UI-PREFS@1、C-APP-INFO@1、C-FONT-LIST@1、C-CHAT-EXPORT@1、
+            //  C-TEXT-STYLE-WINDOW@1）
+            ui::get_ui_prefs,
+            ui::set_ui_prefs,
+            ui::get_app_version,
+            fonts::list_system_fonts,
+            export::save_chat_export,
+            ui::open_text_style_window,
+            ui::close_text_style_window,
+            // AI 记忆（C-MEMORY@1）：memory.json 原子读写，与 config.json 解耦
+            memory::get_memory_state,
+            memory::set_memory_settings,
+            memory::append_memory_items,
+            memory::delete_memory_item,
+            memory::clear_memory_history,
+            memory::set_memory_summary,
+            memory::clear_all_memory,
+            // 检查更新（C-UPDATE-CHECK@1）/ 系统浏览器外链（C-EXTERNAL-LINK@1）
+            update::check_latest_release,
+            external::open_external_url
         ])
         .run(tauri::generate_context!())
-        .expect("error while running DesktopPet (Tauri) application");
+        .expect("error while running MoeDesktopPet (Tauri) application");
 }
 
 // ---------------------------------------------------------------------------
@@ -1258,6 +1759,37 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    // ---- 托盘左键切换设置窗：纯决策单测（T7A） ----
+
+    #[test]
+    fn decide_settings_toggle_close_when_existing_and_visible() {
+        assert_eq!(
+            decide_settings_toggle(true, true),
+            SettingsToggleAction::Close
+        );
+    }
+
+    #[test]
+    fn decide_settings_toggle_show_when_existing_but_hidden() {
+        assert_eq!(
+            decide_settings_toggle(true, false),
+            SettingsToggleAction::Show
+        );
+    }
+
+    #[test]
+    fn decide_settings_toggle_create_when_absent() {
+        assert_eq!(
+            decide_settings_toggle(false, false),
+            SettingsToggleAction::Create
+        );
+        // 不存在时 visible 参数无意义，仍应创建
+        assert_eq!(
+            decide_settings_toggle(false, true),
+            SettingsToggleAction::Create
+        );
     }
 
     // ---- derive_base_model_name：计划 acceptance ② ----
@@ -1381,5 +1913,145 @@ mod tests {
             "目录名超过 {MAX_MODEL_NAME_LEN} 字符: {}",
             name.chars().count()
         );
+    }
+
+    // ---- 主题读取 / RMW 写入（C-THEME@1）----
+
+    #[test]
+    fn theme_read_falls_back_to_dark_without_rewriting_file() {
+        let tmp = TempDir::new("theme-read");
+        let path = tmp.path().join("config.json");
+
+        // 文件缺失 → dark，且不创建文件
+        assert_eq!(read_theme_at(&path), THEME_DARK);
+        assert!(!path.exists(), "读取不得创建配置文件");
+
+        // 缺失 theme 键
+        fs::write(&path, r#"{"llm":{"apiKey":"k"}}"#).expect("写入配置失败");
+        assert_eq!(read_theme_at(&path), THEME_DARK);
+
+        // 非法值：非白名单 / 大小写不符 / 非字符串 / null
+        for raw in [
+            r#"{"theme":"blue"}"#,
+            r#"{"theme":"Dark"}"#,
+            r#"{"theme":1}"#,
+            r#"{"theme":null}"#,
+        ] {
+            fs::write(&path, raw).expect("写入配置失败");
+            assert_eq!(read_theme_at(&path), THEME_DARK, "非法主题应回退 dark: {raw}");
+            assert_eq!(
+                fs::read_to_string(&path).expect("读取配置失败"),
+                raw,
+                "读取兜底不得改写文件"
+            );
+        }
+
+        // 损坏 JSON → dark，且文件保持原样
+        let broken = "{\"theme\":\"beige\",";
+        fs::write(&path, broken).expect("写入配置失败");
+        assert_eq!(read_theme_at(&path), THEME_DARK);
+        assert_eq!(
+            fs::read_to_string(&path).expect("读取配置失败"),
+            broken,
+            "损坏配置不得被读取改写"
+        );
+
+        // 白名单值
+        fs::write(&path, r#"{"theme":"beige"}"#).expect("写入配置失败");
+        assert_eq!(read_theme_at(&path), THEME_BEIGE);
+    }
+
+    #[test]
+    fn theme_write_preserves_sibling_and_unknown_keys() {
+        let tmp = TempDir::new("theme-rmw");
+        let path = tmp.path().join("config.json");
+        let original = serde_json::json!({
+            "theme": "dark",
+            "llm": {
+                "baseUrl": "https://api.deepseek.com",
+                "model": "deepseek-chat",
+                "apiKey": "sk-test-only",
+            },
+            "pomodoro": { "workMinutes": 30, "breakMinutes": 6 },
+            "externalModels": [{ "id": "r1", "path": "D:/models/肥牛" }],
+            "importRoot": "D:/models",
+            "unknownKey": { "nested": [1, 2, 3], "flag": true },
+        });
+        fs::write(
+            &path,
+            serde_json::to_string_pretty(&original).expect("序列化失败"),
+        )
+        .expect("写入配置失败");
+
+        assert!(
+            write_theme_at(&path, THEME_BEIGE).expect("写入主题失败"),
+            "合法主题应返回 true"
+        );
+
+        let doc: JsonValue = serde_json::from_str(&fs::read_to_string(&path).expect("读取配置失败"))
+            .expect("解析配置失败");
+        assert_eq!(
+            doc.get("theme").and_then(JsonValue::as_str),
+            Some(THEME_BEIGE)
+        );
+        for key in [
+            "llm",
+            "pomodoro",
+            "externalModels",
+            "importRoot",
+            "unknownKey",
+        ] {
+            assert_eq!(doc.get(key), original.get(key), "键 `{key}` 必须原样保留");
+        }
+        assert_eq!(read_theme_at(&path), THEME_BEIGE);
+    }
+
+    #[test]
+    fn theme_write_creates_file_when_missing() {
+        let tmp = TempDir::new("theme-create");
+        let path = tmp.path().join("nested").join("config.json");
+
+        assert!(write_theme_at(&path, THEME_DARK).expect("写入主题失败"));
+        let doc: JsonValue = serde_json::from_str(&fs::read_to_string(&path).expect("读取配置失败"))
+            .expect("解析配置失败");
+        assert_eq!(doc, serde_json::json!({ "theme": "dark" }));
+    }
+
+    #[test]
+    fn theme_write_rejects_invalid_value_without_touching_file() {
+        let tmp = TempDir::new("theme-invalid");
+        let path = tmp.path().join("config.json");
+        let original = r#"{"llm":{"apiKey":"sk-test-only"},"theme":"dark"}"#;
+        fs::write(&path, original).expect("写入配置失败");
+
+        for invalid in ["", "blue", "Dark", "BEIGE", " dark", "dark "] {
+            assert!(
+                !write_theme_at(&path, invalid).expect("非法主题不应报错"),
+                "非法主题 `{invalid}` 应返回 false"
+            );
+            assert_eq!(
+                fs::read_to_string(&path).expect("读取配置失败"),
+                original,
+                "非法主题 `{invalid}` 不得改写文件"
+            );
+        }
+    }
+
+    #[test]
+    fn theme_write_refuses_corrupted_or_non_object_config() {
+        let tmp = TempDir::new("theme-broken");
+        let path = tmp.path().join("config.json");
+
+        // 损坏 JSON：返回错误且不覆盖原文件
+        let broken = "{\"llm\":{\"apiKey\":\"sk-test-only\"},";
+        fs::write(&path, broken).expect("写入配置失败");
+        assert!(write_theme_at(&path, THEME_DARK).is_err());
+        assert_eq!(fs::read_to_string(&path).expect("读取配置失败"), broken);
+
+        // 顶层非对象：同样拒绝写入
+        let array = "[1,2,3]";
+        fs::write(&path, array).expect("写入配置失败");
+        assert!(write_theme_at(&path, THEME_BEIGE).is_err());
+        assert_eq!(fs::read_to_string(&path).expect("读取配置失败"), array);
     }
 }
