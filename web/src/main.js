@@ -42,6 +42,7 @@ import {
   sanitizeExportText
 } from './chat/chatExport.js';
 import { createStartupHint } from './ui/startupHint.js';
+import { createPetContextMenu } from './ui/contextMenu.js';
 import {
   initI18n,
   onLanguageChange,
@@ -54,6 +55,10 @@ import {
 import './i18n.main.js';
 
 import { createInstanceStore } from './app/instances.js';
+import { installGlobalErrorLogger } from './ui/errorLog.js';
+
+// 全局前端异常落盘（C-FRONTEND-LOG@1）：主窗捕获不到壳层崩溃，但能留下 JS 异常线索
+installGlobalErrorLogger(bridge, 'main');
 
 /** localStorage 键名（实例键由 app/instances.js 独占，此处不得读写） */
 const LS = {
@@ -461,7 +466,8 @@ function resolveModelUrl(url) {
 
 function guessModelType(url) {
   if (/\.model3\.json(\?|$)/i.test(url)) return 'Cubism4';
-  if (/\.model\.json(\?|$)/i.test(url)) return 'Cubism2';
+  // Cubism2：`xxx.model.json` 或标准裸名 `model.json`
+  if (/\.model\.json(\?|$)/i.test(url) || /(^|\/)model\.json(\?|$)/i.test(url)) return 'Cubism2';
   return 'Model';
 }
 
@@ -810,6 +816,13 @@ async function start() {
    * @type {null|{history:Function,getHistory?:Function}}
    */
   let chatController = null;
+
+  /**
+   * 桌宠右键菜单控制器（仅在桌面运行时创建；浏览器预览为 null）。
+   * 提供「打开设置 / 退出」两项；在 start() 后段初始化，退出时 destroy()。
+   * @type {null|{show:Function,hide:Function,destroy:Function}}
+   */
+  let petContextMenu = null;
 
   // 全屏透明应用：backgroundAlpha=0 保证窗口主体透明
   const app = new window.PIXI.Application({
@@ -1418,7 +1431,8 @@ async function start() {
         }
         case 'switch-model': {
           const url = typeof payload.url === 'string' ? payload.url.trim() : '';
-          if (url) await switchTo(url, findCatalogModel(url), false);
+          const instanceId = typeof payload.instanceId === 'string' ? payload.instanceId : '';
+          if (url) await switchTo(url, findCatalogModel(url), false, instanceId);
           break;
         }
         case 'add-instance': {
@@ -1447,6 +1461,8 @@ async function start() {
         }
         case 'refresh-models': {
           await refreshModelList();
+          // 立即上报一次快照：设置窗口的「刷新」按钮无需再等节流窗口
+          notifyPetStateChanged(true);
           break;
         }
         case 'set-rain': {
@@ -1466,9 +1482,88 @@ async function start() {
           await refreshImportRoot();
           break;
         }
+        case 'clear-import-root': {
+          // 恢复默认导入落点（程序目录 models/）：清后端 config.json 的 importRoot
+          if (typeof bridge.clearImportRoot !== 'function') {
+            showToast('当前外壳不支持恢复默认模型存放目录');
+            break;
+          }
+          try {
+            await bridge.clearImportRoot();
+          } catch (err) {
+            showToast('恢复默认模型存放目录失败：' + ((err && err.message) || err));
+            break;
+          }
+          await refreshImportRoot();
+          break;
+        }
+        case 'pick-external-model-dir': {
+          // 选择（追加）外部模型文件夹：弹框 → 持久化 → 刷新缓存与模型列表
+          if (!bridge.capabilities || !bridge.capabilities.externalModelsDir
+            || typeof bridge.pickExternalModelsDir !== 'function') {
+            showToast('当前外壳不支持外部模型文件夹');
+            break;
+          }
+          try {
+            await bridge.pickExternalModelsDir(); // 取消 → null，列表不变
+          } catch (err) {
+            showToast('选择外部模型文件夹失败：' + ((err && err.message) || err));
+            break;
+          }
+          await refreshExternalDirsCache();
+          try { await refreshModelList(); } catch (_) { /* 列表刷新失败不影响地址保存 */ }
+          notifyPetStateChanged(true);
+          break;
+        }
+        case 'remove-external-model-dir': {
+          // 移除指定外部模型文件夹（只改引用，不删磁盘文件）
+          const target = typeof payload.idOrPath === 'string' ? payload.idOrPath.trim() : '';
+          if (!target) break;
+          if (typeof bridge.removeExternalModelsDir !== 'function') {
+            showToast('当前外壳不支持外部模型文件夹');
+            break;
+          }
+          try {
+            await bridge.removeExternalModelsDir(target);
+          } catch (err) {
+            showToast('移除外部模型文件夹失败：' + ((err && err.message) || err));
+            break;
+          }
+          await refreshExternalDirsCache();
+          try { await refreshModelList(); } catch (_) { /* 同上 */ }
+          notifyPetStateChanged(true);
+          break;
+        }
+        case 'clear-external-model-dirs': {
+          if (typeof bridge.clearExternalModelsDirs !== 'function') {
+            showToast('当前外壳不支持外部模型文件夹');
+            break;
+          }
+          try {
+            const ok = await bridge.clearExternalModelsDirs();
+            if (!ok) {
+              showToast('清空外部模型文件夹失败');
+              break;
+            }
+          } catch (err) {
+            showToast('清空外部模型文件夹失败：' + ((err && err.message) || err));
+            break;
+          }
+          await refreshExternalDirsCache();
+          try { await refreshModelList(); } catch (_) { /* 同上 */ }
+          notifyPetStateChanged(true);
+          break;
+        }
         case 'quit': {
           const ok = await bridge.quit();
           if (!ok) showToast('当前环境不支持退出');
+          break;
+        }
+        case 'clear-chat': {
+          // 清空会话：重置聊天协调器，使下一轮 system 重新发送「完整版」角色提示（首轮语义）
+          if (chatController && typeof chatController.resetSession === 'function') {
+            chatController.resetSession();
+          }
           break;
         }
         case 'pet-say': {
@@ -2276,6 +2371,33 @@ async function start() {
   petRuntime.ready = true;
   requestPetStateReport(true);
 
+  // ---------------- 桌宠右键菜单（打开设置 / 退出） ----------------
+  // 仅在桌面运行时启用（浏览器预览跳过）；只响应 contextmenu，不与左键双击/拖拽/齿轮 FAB 冲突。
+  if (bridge.isDesktop) {
+    try {
+      petContextMenu = createPetContextMenu({
+        onOpenSettings: () => {
+          try { bridge.openSettingsWindow(); } catch (err) {
+            console.warn('[main] 右键菜单打开设置失败:', err);
+          }
+        },
+        onQuit: () => {
+          try { bridge.quit(); } catch (err) {
+            console.warn('[main] 右键菜单退出失败:', err);
+          }
+        }
+      });
+      // 右键桌宠任意位置 → 阻止系统默认菜单并弹出自定义菜单
+      document.addEventListener('contextmenu', (event) => {
+        try { event.preventDefault(); } catch (_) { /* 忽略 */ }
+        if (petContextMenu) petContextMenu.show(event.clientX, event.clientY);
+      });
+    } catch (err) {
+      console.warn('[main] 初始化右键菜单失败（已降级为无右键菜单）:', err);
+      petContextMenu = null;
+    }
+  }
+
 
   // 兜底周期：无论是否有显式变化，每 2s 上报一次完整快照（契约建议；窗口总线不可用时为空转）
   const petStateFallbackTimer = windowBusEnabled
@@ -2341,6 +2463,12 @@ async function start() {
       console.warn('[main] 销毁气泡层失败:', err);
     }
     try {
+      if (petContextMenu) petContextMenu.destroy();
+      petContextMenu = null;
+    } catch (err) {
+      console.warn('[main] 销毁右键菜单失败:', err);
+    }
+    try {
       if (startupHint) startupHint.destroy();
       startupHint = null;
     } catch (err) {
@@ -2393,10 +2521,25 @@ function describeModel(model) {
  * @param {string} url 模型 URL（原始或已解析）
  * @param {object|null} modelMeta 清单条目（取 name）
  * @param {boolean} fromExternal 为 true 时不弹「已切换」toast（由调用方统一提示）
+ * @param {string} [instanceId] 「显示模型」里选中的实例 id；缺省/无效 → 沿用当前活动实例
  * @returns {Promise<string|null>} 解析后的模型 URL
  */
-async function switchTo(url, modelMeta, fromExternal) {
+async function switchTo(url, modelMeta, fromExternal, instanceId) {
   if (!url) return null;
+  // 只替换「显示模型」中选中的实例：显式把活动实例切到该 id，再走 loadModel 的替换语义。
+  // 不传/实例已不存在 → 保持旧行为（替换当前活动实例），避免误伤其它实例。
+  const targetId = typeof instanceId === 'string' ? instanceId.trim() : '';
+  if (targetId) {
+    try {
+      if (typeof modelLoader.getInstance === 'function' && modelLoader.getInstance(targetId)) {
+        modelLoader.setActiveInstance(targetId);
+      } else {
+        console.warn(`[main] switchTo 指定的实例不存在，沿用当前活动实例：${targetId}`);
+      }
+    } catch (err) {
+      console.warn('[main] switchTo 切换目标实例失败，沿用当前活动实例:', err);
+    }
+  }
   const resolved = resolveModelUrl(url);
   // R3-3：一并把目标模型的原始路径交给 modelLoader，替换活动实例时同步更新实例 rawUrl
   // （缺省/不可持久化 → undefined，由 modelLoader 保留旧值并告警）

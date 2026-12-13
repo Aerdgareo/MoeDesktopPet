@@ -106,32 +106,65 @@ function getConfigPath() {
   return path.join(app.getPath('userData'), 'config.json');
 }
 
+/** config.json 是否处于「损坏」状态（C-CONFIG-CORRUPT@1）：true 时拒绝一切写回 */
+let configCorrupt = false;
+/** 是否已为损坏文件做过备份（避免每次读取都写备份） */
+let configCorruptBackedUp = false;
+
 /**
  * 读取整份配置文档（契约 C-CONFIG@1 / C-CONFIG@2）。
  *
  * 语义：文件缺失 / 读取失败 / JSON 损坏 / 顶层非对象 → 一律返回 `{}`，绝不抛错；
  * 其余未知键原样保留，供向前兼容使用。
+ *
+ * C-CONFIG-CORRUPT@1（2.0.7）：JSON 损坏时置 `configCorrupt = true` 并备份一次损坏文件，
+ * 之后本会话**拒绝任何写回**（与 Tauri 壳一致），避免把用户其它键（含 llm.apiKey）清空。
  * @returns {Record<string, any>} 配置文档对象
  */
 function loadConfigDoc() {
+  let raw = null;
   try {
-    const raw = fs.readFileSync(getConfigPath(), 'utf8');
-    const parsed = JSON.parse(raw);
-    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed;
+    raw = fs.readFileSync(getConfigPath(), 'utf8');
   } catch (_err) {
-    // 文件不存在 / 损坏：视为空配置
+    // 文件不存在 / 不可读：视为空配置（不属于「损坏」，允许正常写回）
+    configCorrupt = false;
+    return {};
   }
-  return {};
+  try {
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      configCorrupt = false;
+      return parsed;
+    }
+    throw new Error('config.json 顶层不是对象');
+  } catch (_err) {
+    configCorrupt = true;
+    if (!configCorruptBackedUp) {
+      configCorruptBackedUp = true;
+      try {
+        fs.copyFileSync(getConfigPath(), `${getConfigPath()}.corrupt-${Date.now()}.bak`);
+        console.warn('[main] config.json 解析失败，已备份损坏文件；本次会话拒绝写回配置');
+      } catch (backupErr) {
+        console.warn('[main] config.json 损坏且备份失败：', backupErr && backupErr.message);
+      }
+    }
+    return {};
+  }
 }
 
 /**
  * 写回整份配置文档（read-modify-write 的落点）：确保 userData 目录存在，pretty 写出。
  *
  * 失败只记录日志并返回 false（不抛未捕获异常；错误日志不含 llm.apiKey）。
+ * 配置处于「损坏」状态时直接拒绝写回（C-CONFIG-CORRUPT@1）。
  * @param {Record<string, any>} doc
  * @returns {boolean} 是否成功写盘
  */
 function saveConfigDoc(doc) {
+  if (configCorrupt) {
+    console.warn('[main] config.json 处于损坏状态，拒绝写回（避免覆盖用户配置）');
+    return false;
+  }
   try {
     const dir = app.getPath('userData');
     fs.mkdirSync(dir, { recursive: true });
@@ -484,7 +517,7 @@ const DEFAULT_CHAT_BUBBLE_STROKE_WIDTH = 0.4;
 /** 旧版默认描边宽度：读取视图遇到该值视为旧默认，迁移为新默认（不写盘）。 */
 const LEGACY_CHAT_BUBBLE_STROKE_WIDTH = 1.5;
 /** 描边宽度硬上限（另受字号/8 约束）。 */
-const CHAT_BUBBLE_STROKE_WIDTH_MAX = 4;
+const CHAT_BUBBLE_STROKE_WIDTH_MAX = 2;
 
 /**
  * 内置默认系统提示词（C-SYSTEM-PROMPT@1，必须与 Tauri 逐字一致）。
@@ -619,8 +652,8 @@ function normalizeBubbleFontSize(value) {
 /**
  * 归一化气泡描边宽度（C-CHAT-PREFS@3 纯函数；须与 Tauri / 前端同式）。
  *
- * 规则：非 number / 非有限数 → 0.4；先钳 0..4；再 `min(value, fontSize/8)`；
- * 保留 1 位小数；0 合法（无描边）。字号非法时按默认 18 计算上限。
+ * 规则：非 number / 非有限数 → 0.4；先钳 0..2；再 `min(value, fontSize/8)`；
+ * 保留 2 位小数（滑块步进 0.05）；0 合法（无描边）。字号非法时按默认 18 计算上限。
  * @param {*} raw 用户输入的描边宽度
  * @param {*} fontSize 同一气泡的字号（12–48 整数，非法→18）
  * @returns {number}
@@ -630,7 +663,7 @@ function normalizeStrokeWidth(raw, fontSize) {
   width = Math.min(CHAT_BUBBLE_STROKE_WIDTH_MAX, Math.max(0, width));
   const fs = normalizeBubbleFontSize(fontSize);
   width = Math.min(width, fs / 8);
-  return Math.round(width * 10) / 10;
+  return Math.round(width * 100) / 100;
 }
 
 /**
@@ -690,16 +723,20 @@ function normalizeChatSection(section) {
 /**
  * 归一化气泡字体：trim；空→'Microsoft YaHei'；仅允许字母/数字/空格/中文/逗号/连字符/引号
  * （过滤 `;{}` 等其余字符）；超过 64 个码点截断。
+ *
+ * 注册表字体别名（`Microsoft YaHei & Microsoft YaHei UI`）里的 `&` 会让 CSS 整条声明失效，
+ * 故先截断到首个 `&` 之前，再过滤并折叠空白（与 chat.rs / bridge 同式）。
  * @param {*} value
  * @returns {string}
  */
 function normalizeBubbleFontFamily(value) {
   if (typeof value !== 'string') return DEFAULT_CHAT_BUBBLE_FONT;
-  let s = value.trim();
+  const cut = value.search(/[&＆]/);
+  let s = (cut === -1 ? value : value.slice(0, cut)).trim();
   if (!s) return DEFAULT_CHAT_BUBBLE_FONT;
   // 白名单：ASCII 字母/数字/空格、中文、半角/全角逗号、连字符、半角/弯引号；其余（含 ;{}）过滤
   s = s.replace(/[^A-Za-z0-9 \u4e00-\u9fff,\uFF0C\-'"\u2018\u2019\u201C\u201D]/g, '');
-  s = s.trim();
+  s = s.replace(/\s+/g, ' ').trim();
   if (!s) return DEFAULT_CHAT_BUBBLE_FONT;
   s = truncateByCodePoints(s, CHAT_BUBBLE_FONT_MAX_CHARS).trim();
   return s || DEFAULT_CHAT_BUBBLE_FONT;
@@ -1317,10 +1354,32 @@ function clearAllMemory() {
 // 检查更新（契约 C-UPDATE-CHECK@1：仅提示，不下载 / 不安装 / 不写配置）
 // ---------------------------------------------------------------------------
 const UPDATE_REPOSITORY = 'Aerdgareo/MoeDesktopPet';
+// 版本发现入口：github.com 的 /releases/latest 会 302 到 /releases/tag/{tag}。
+// 不使用 GitHub REST API 域（部分网络下不可达），只读取重定向 Location。
 const UPDATE_RELEASES_LATEST_URL = `https://github.com/${UPDATE_REPOSITORY}/releases/latest`;
-const UPDATE_API_LATEST_URL = `https://api.github.com/repos/${UPDATE_REPOSITORY}/releases/latest`;
 const UPDATE_TIMEOUT_MS = 8000;
-const UPDATE_MAX_RESPONSE_BYTES = 1024 * 1024;
+/** release tag 在 URL 路径中的固定片段。 */
+const UPDATE_TAG_PATH_MARKER = '/releases/tag/';
+
+/**
+ * 从重定向 `Location` 中解析 release tag（纯函数）。
+ * 只认包含 `/releases/tag/` 的 URL（绝对或相对均可），取该片段之后、
+ * 查询串 `?` / 片段 `#` 之前的部分，并去掉尾部 `/`。
+ * 例：`https://github.com/Aerdgareo/MoeDesktopPet/releases/tag/v2.0.0` -> `'v2.0.0'`；
+ * `.../releases/latest`（无 tag）-> `null`。
+ * @param {*} location
+ * @returns {string|null}
+ */
+function parseTagFromLocation(location) {
+  if (typeof location !== 'string') return null;
+  const trimmed = location.trim();
+  if (!trimmed) return null;
+  const index = trimmed.indexOf(UPDATE_TAG_PATH_MARKER);
+  if (index < 0) return null;
+  const rest = trimmed.slice(index + UPDATE_TAG_PATH_MARKER.length);
+  const tag = rest.split(/[?#]/)[0].trim().replace(/\/+$/, '');
+  return tag || null;
+}
 
 /**
  * 解析 `major.minor.patch` 版本号（允许前缀 `v`、允许 `-prerelease` / `+build` 后缀）。
@@ -1367,11 +1426,12 @@ function buildUpdateResult(status, currentVersion, latestVersion, error) {
 }
 
 /**
- * GET GitHub latest release（https、8s 超时、固定 User-Agent、限制响应体大小）。
+ * GET `releases/latest` 并读取 302 的 Location（https、8s 超时、固定 User-Agent）。
+ * Node 的 `https.get` 本身不跟随重定向，这里显式只接受 3xx 并丢弃响应体。
  * 任何失败都 resolve { ok:false }，不 reject。
- * @returns {Promise<{ok:boolean, body?:string}>}
+ * @returns {Promise<{ok:boolean, location?:string}>}
  */
-function fetchLatestReleaseBody() {
+function fetchLatestReleaseLocation() {
   return new Promise((resolve) => {
     let settled = false;
     const finish = (value) => {
@@ -1382,34 +1442,27 @@ function fetchLatestReleaseBody() {
     let req;
     try {
       req = https.get(
-        UPDATE_API_LATEST_URL,
+        UPDATE_RELEASES_LATEST_URL,
         {
           headers: {
-            Accept: 'application/vnd.github+json',
+            Accept: 'text/html',
             'User-Agent': 'MoeDesktopPet'
           }
         },
         (res) => {
+          // 不跟随重定向：只读 3xx 的 Location，响应体直接丢弃。
+          res.resume();
           const status = res.statusCode || 0;
-          if (status < 200 || status >= 300) {
-            res.resume();
+          if (status < 300 || status >= 400) {
             finish({ ok: false });
             return;
           }
-          let body = '';
-          let bytes = 0;
-          res.setEncoding('utf8');
-          res.on('data', (chunk) => {
-            bytes += Buffer.byteLength(chunk, 'utf8');
-            if (bytes > UPDATE_MAX_RESPONSE_BYTES) {
-              res.destroy();
-              finish({ ok: false });
-              return;
-            }
-            body += chunk;
-          });
-          res.on('end', () => finish({ ok: true, body }));
-          res.on('error', () => finish({ ok: false }));
+          const location = res.headers && res.headers.location;
+          if (typeof location !== 'string' || !location) {
+            finish({ ok: false });
+            return;
+          }
+          finish({ ok: true, location });
         }
       );
     } catch (_err) {
@@ -1435,19 +1488,12 @@ async function checkLatestRelease() {
     const current = parseSemver(currentVersion);
     if (!current) return buildUpdateResult('error', currentVersion, undefined, '当前版本无法解析');
 
-    const response = await fetchLatestReleaseBody();
+    const response = await fetchLatestReleaseLocation();
     if (!response || response.ok !== true) {
       return buildUpdateResult('error', currentVersion, undefined, '网络失败');
     }
 
-    let parsed;
-    try {
-      parsed = JSON.parse(response.body || '');
-    } catch (_err) {
-      return buildUpdateResult('error', currentVersion, undefined, '网络失败');
-    }
-
-    const tagName = parsed && typeof parsed.tag_name === 'string' ? parsed.tag_name : '';
+    const tagName = parseTagFromLocation(response.location);
     const latest = parseSemver(tagName);
     if (!latest) return buildUpdateResult('error', currentVersion, undefined, '版本号无法解析');
 
@@ -1567,7 +1613,20 @@ function stripFontSuffix(name) {
 }
 
 /**
- * 解析 PowerShell 输出（每行一个字体名），去后缀、丢弃空行。
+ * 去掉字体族别名段：注册表值名形如 `Microsoft YaHei & Microsoft YaHei UI`。
+ * `&` 不是合法的 CSS `font-family` 族名字符，保留会让整条声明失效（换字体看似没效果），
+ * 因此只保留首个 `&` 之前的族名。
+ * @param {string} name
+ * @returns {string}
+ */
+function stripFontAlias(name) {
+  if (typeof name !== 'string') return '';
+  const idx = name.search(/[&＆]/);
+  return (idx === -1 ? name : name.slice(0, idx)).trim();
+}
+
+/**
+ * 解析 PowerShell 输出（每行一个字体名），去后缀、去别名段、丢弃空行。
  * @param {string} stdout
  * @returns {string[]}
  */
@@ -1575,7 +1634,7 @@ function parseFontRegistryOutput(stdout) {
   if (typeof stdout !== 'string') return [];
   return stdout
     .split(/\r?\n/)
-    .map(stripFontSuffix)
+    .map((line) => stripFontAlias(stripFontSuffix(line)))
     .filter((name) => !!name);
 }
 
@@ -2688,8 +2747,9 @@ const LLM_ERROR_DETAIL_MAX_CHARS = 200;
 function maskApiKey(apiKey) {
   const chars = Array.from(typeof apiKey === 'string' ? apiKey : '');
   if (chars.length === 0) return '';
-  if (chars.length <= 8) return '****';
-  return `${chars.slice(0, 4).join('')}****${chars.slice(-4).join('')}`;
+  // 短 key 不泄露长度：统一 8 个星号
+  if (chars.length <= 8) return '********';
+  return `${chars.slice(0, 4).join('')}********${chars.slice(-4).join('')}`;
 }
 
 /**
@@ -2755,6 +2815,18 @@ function getLlmConfigView() {
     hasKey: config.apiKey.length > 0,
     apiKeyMasked: maskApiKey(config.apiKey)
   };
+}
+
+/**
+ * 显式读取明文 API Key（仅供设置页「小眼睛」回显）。
+ *
+ * 与 `getLlmConfigView`（永远只给掩码）不同：只有前端显式调用才返回明文；
+ * 不写日志、不缓存、不回传给别的窗口。
+ * @returns {string}
+ */
+function getLlmApiKeyPlain() {
+  const config = readLlmSection();
+  return typeof config.apiKey === 'string' ? config.apiKey : '';
 }
 
 /**
@@ -2857,6 +2929,206 @@ async function handleLlmChat(messages) {
     return { ok: false, error: `请求失败：${reason || '网络异常'}` };
   } finally {
     clearTimeout(timeoutId);
+  }
+}
+
+/** 流式聊天整体超时（毫秒）：与 Tauri 壳 180s 对齐 */
+const LLM_STREAM_TIMEOUT_MS = 180000;
+/** 流式累计内容上限（字符）：防止模型异常输出撑爆前端气泡 */
+const LLM_STREAM_MAX_CHARS = 60000;
+
+/**
+ * 流式发起 OpenAI 兼容对话（`stream=true`，C-LLM-STREAM@1）。
+ *
+ * 分片经 `pet:chat-stream` 推回发起窗口：`{requestId, delta}`；
+ * 终态 `{requestId, done:true, ok:true, content}` 或 `{..., ok:false, error}`。
+ * 窗口关闭 / 推送失败一律静默；错误文本脱敏截断，日志不含 messages / key。
+ *
+ * @param {Electron.IpcMainInvokeEvent} event 发起方（用于回推分片）
+ * @param {*} messages `Array<{role:'system'|'user'|'assistant', content:string}>`
+ * @param {*} requestId 前端生成的请求 id（用于过滤分片归属）
+ * @returns {Promise<void>}
+ */
+async function handleLlmChatStream(event, messages, requestId) {
+  const id = typeof requestId === 'string' && requestId ? requestId : 'stream-unknown';
+  /** 向发起窗口推送一条流式事件（窗口已销毁则静默） */
+  const send = (payload) => {
+    try {
+      if (event && event.sender && !event.sender.isDestroyed()) {
+        event.sender.send('pet:chat-stream', Object.assign({ requestId: id }, payload));
+      }
+    } catch (_err) {
+      // 窗口已关闭：静默
+    }
+  };
+
+  const config = readLlmSection();
+  if (!config.baseUrl.trim() || !config.model.trim() || !config.apiKey) {
+    send({ done: true, ok: false, error: '未配置大模型' });
+    return;
+  }
+
+  const list = Array.isArray(messages) ? messages : [];
+  const safeMessages = list
+    .filter((m) => m && typeof m === 'object' && typeof m.content === 'string' && m.content.length > 0)
+    .map((m) => ({
+      role: m.role === 'system' || m.role === 'assistant' ? m.role : 'user',
+      content: m.content
+    }));
+  if (safeMessages.length === 0) {
+    send({ done: true, ok: false, error: '消息为空' });
+    return;
+  }
+  if (typeof fetch !== 'function') {
+    send({ done: true, ok: false, error: '请求失败：当前运行时不支持网络请求' });
+    return;
+  }
+
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), LLM_STREAM_TIMEOUT_MS);
+  let full = '';
+  try {
+    const response = await fetch(buildChatEndpoint(config.baseUrl), {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${config.apiKey}`
+      },
+      body: JSON.stringify({ model: config.model, messages: safeMessages, stream: true }),
+      signal: controller.signal
+    });
+
+    if (!response.ok) {
+      let text = '';
+      try {
+        text = await response.text();
+      } catch (_err) { /* 忽略：按状态码提示 */ }
+      const detail = sanitizeErrorDetail(text, config.apiKey);
+      send({
+        done: true,
+        ok: false,
+        error: detail ? `HTTP ${response.status}：${detail}` : `HTTP ${response.status}`
+      });
+      return;
+    }
+
+    if (!response.body || typeof response.body.getReader !== 'function') {
+      send({ done: true, ok: false, error: '请求失败：当前运行时不支持流式响应' });
+      return;
+    }
+
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder('utf-8');
+    let buffer = '';
+    let finished = false;
+    while (!finished) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      let idx = buffer.indexOf('\n');
+      while (idx >= 0) {
+        const line = buffer.slice(0, idx).replace(/\r$/, '');
+        buffer = buffer.slice(idx + 1);
+        idx = buffer.indexOf('\n');
+        if (!line.startsWith('data:')) continue;
+        const data = line.slice(5).trim();
+        if (!data) continue;
+        if (data === '[DONE]') {
+          finished = true;
+          break;
+        }
+        let parsed = null;
+        try {
+          parsed = JSON.parse(data);
+        } catch (_err) {
+          continue;
+        }
+        const choice = parsed && Array.isArray(parsed.choices) ? parsed.choices[0] : null;
+        const delta = choice && choice.delta && typeof choice.delta.content === 'string'
+          ? choice.delta.content
+          : '';
+        if (!delta || full.length >= LLM_STREAM_MAX_CHARS) continue;
+        full += delta;
+        send({ delta });
+      }
+    }
+
+    if (!full.trim()) {
+      send({ done: true, ok: false, error: '模型返回空内容' });
+    } else {
+      send({ done: true, ok: true, content: full });
+    }
+  } catch (err) {
+    if (err && err.name === 'AbortError') {
+      send({ done: true, ok: false, error: '请求失败：超时（180 秒）' });
+      return;
+    }
+    const reason = sanitizeErrorDetail(err && err.message, config.apiKey);
+    send({ done: true, ok: false, error: `请求失败：${reason || '网络异常'}` });
+  } finally {
+    clearTimeout(timeoutId);
+  }
+}
+
+/** 开机自启注册表值名（与 Tauri 壳同名，便于互相识别同一登录项） */
+const AUTOSTART_ITEM_NAME = 'MoeDesktopPet';
+
+/**
+ * 读取开机自启状态（C-AUTOSTART@1）。
+ * @returns {boolean} 失败 / 不支持 → false
+ */
+function getAutostartState() {
+  try {
+    const info = app.getLoginItemSettings({ path: process.execPath, name: AUTOSTART_ITEM_NAME });
+    return !!(info && info.openAtLogin === true);
+  } catch (_err) {
+    return false;
+  }
+}
+
+/**
+ * 设置开机自启（C-AUTOSTART@1）：写入后回读校验，保证返回的是真实状态。
+ * @param {boolean} enabled
+ * @returns {boolean} 是否成功
+ */
+function setAutostartState(enabled) {
+  try {
+    app.setLoginItemSettings({
+      openAtLogin: enabled === true,
+      path: process.execPath,
+      name: AUTOSTART_ITEM_NAME,
+      args: []
+    });
+    return getAutostartState() === (enabled === true);
+  } catch (err) {
+    console.warn('[main] 设置开机自启失败：', err && err.message);
+    return false;
+  }
+}
+
+/**
+ * 追加一条前端异常日志（C-FRONTEND-LOG@1）：logs/frontend.log，>1MB 轮转。
+ * @param {*} payload `{ message, stack?, source? }`
+ * @returns {boolean} 是否写入成功
+ */
+function appendFrontendLog(payload) {
+  try {
+    const input = payload && typeof payload === 'object' ? payload : {};
+    const clip = (value, max) => (typeof value === 'string' ? value.slice(0, max) : '');
+    const message = clip(input.message, 2000);
+    if (!message) return false;
+    const dir = app.getPath('logs');
+    fs.mkdirSync(dir, { recursive: true });
+    const file = path.join(dir, 'frontend.log');
+    try {
+      if (fs.statSync(file).size > 1048576) fs.renameSync(file, path.join(dir, 'frontend.log.1'));
+    } catch (_err) { /* 文件不存在 / 轮转失败：继续追加 */ }
+    const line = `[${Date.now()}] source=${clip(input.source, 64) || '-'} msg=${message}\nstack=${clip(input.stack, 4000)}\n`;
+    fs.appendFileSync(file, line, 'utf8');
+    return true;
+  } catch (err) {
+    console.warn('[main] 写入前端日志失败：', err && err.message);
+    return false;
   }
 }
 
@@ -3160,8 +3432,13 @@ function registerIpc() {
 
   // —— 大模型（C-LLM@1；密钥只在主进程内使用，对外仅掩码）——
   ipcMain.handle('pet:get-llm-config', () => getLlmConfigView());
+  // 显式明文回读（仅供设置页「小眼睛」；主进程不记录日志）
+  ipcMain.handle('pet:get-llm-api-key', () => getLlmApiKeyPlain());
   ipcMain.handle('pet:set-llm-config', (_event, patch) => applyLlmConfig(patch));
   ipcMain.handle('pet:llm-chat', (_event, messages) => handleLlmChat(messages));
+  // 流式聊天（C-LLM-STREAM@1）：分片经 'pet:chat-stream' 推回发起窗口
+  ipcMain.handle('pet:llm-chat-stream', (event, messages, requestId) =>
+    handleLlmChatStream(event, messages, requestId));
 
   // —— 大模型列模型（C-LLM@2.2）：Key 只在主进程使用，返回/日志不含密钥 ——
   ipcMain.handle('pet:list-llm-models', (_event, baseUrl) => handleListLlmModels(baseUrl));
@@ -3218,6 +3495,15 @@ function registerIpc() {
   });
   ipcMain.handle('pet:report-chat-log', (_event, messages) => {
     reportChatLog(messages);
+    return true;
+  });
+
+  // —— 2.0.7：开机自启 / 前端异常日志 / 主窗提升（气泡压在输入条之上）——
+  ipcMain.handle('pet:get-autostart', () => getAutostartState());
+  ipcMain.handle('pet:set-autostart', (_event, enabled) => setAutostartState(enabled === true));
+  ipcMain.handle('pet:log-frontend-error', (_event, payload) => appendFrontendLog(payload));
+  ipcMain.handle('pet:raise-pet-window', () => {
+    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.moveTop();
     return true;
   });
 }
@@ -3294,7 +3580,8 @@ function scanModelsInRoot(rootDir, source, makeUrl) {
     }
     if (!entryFile) {
       for (const f of files) {
-        if (f.isFile() && /\.model\.json$/i.test(f.name)) { entryFile = f.name; break; }
+        // Cubism2：`model.json`（标准裸名）或 `xxx.model.json`
+        if (f.isFile() && /^(model\.json|.+\.model\.json)$/i.test(f.name)) { entryFile = f.name; break; }
       }
     }
     if (!entryFile) continue; // 无入口文件 → 跳过（幂等：不产生噪声条目）
@@ -3488,14 +3775,14 @@ function writeModelsManifest(manifest) {
 function detectModelType(entryFileName) {
   const lower = String(entryFileName).toLowerCase();
   if (lower.endsWith('.model3.json')) return 'Cubism4';
-  if (lower.endsWith('.model.json')) return 'Cubism2';
+  if (lower === 'model.json' || lower.endsWith('.model.json')) return 'Cubism2';
   return 'Cubism4'; // 兜底：未知后缀按 Cubism4 处理
 }
 
 /** 依据入口文件名判定 Cubism 大版本号（2 / 4），供目录命名使用 */
 function detectCubismVersion(entryFileName) {
   const lower = String(entryFileName).toLowerCase();
-  if (lower.endsWith('.model.json')) return 2;
+  if (lower === 'model.json' || lower.endsWith('.model.json')) return 2;
   return 4; // .model3.json 及其它未知后缀均按 Cubism4 处理
 }
 
@@ -4685,6 +4972,7 @@ module.exports = {
 
   // —— 检查更新 / 外链（C-UPDATE-CHECK@1 / C-EXTERNAL-LINK@1）——
   checkLatestRelease,
+  parseTagFromLocation,
   parseSemver,
   compareSemver,
   isAllowedExternalUrl,

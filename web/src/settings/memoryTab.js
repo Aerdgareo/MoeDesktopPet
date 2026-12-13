@@ -524,6 +524,8 @@ function ensureStyle() {
 
 const EXPORT_RESULT_TIMEOUT_MS = 12000;
 const CHAT_EXPORT_RESULT_CHANNEL = 'moe:chat-export-result';
+/** 记忆变更广播通道：主窗聊天成功后广播，设置窗监听以实时刷新列表（与 chatController 一致） */
+const MEMORY_CHANGED_CHANNEL = 'moe:memory-changed';
 const EXPORT_FORMATS = Object.freeze(['md', 'json']);
 
 /**
@@ -596,6 +598,46 @@ function createExportResultListener(Ctor) {
   };
 }
 
+/**
+ * 创建「记忆已变更」监听器（BroadcastChannel）。不可用返回 null（安全降级，仅失去实时刷新）。
+ * 收到任意 `moe:memory-changed` 消息后回调 `onChanged`（异常吞掉，不影响监听）。
+ *
+ * @param {Function|false|null|undefined} Ctor 可注入的 BroadcastChannel 构造器（测试用；false=禁用）
+ * @param {() => void} onChanged 收到通知时的回调
+ * @returns {{dispose: () => void}|null}
+ */
+function createMemoryChangeListener(Ctor, onChanged) {
+  if (Ctor === false) return null;
+  const ChannelCtor = Ctor || (typeof BroadcastChannel === 'function' ? BroadcastChannel : null);
+  if (!ChannelCtor || typeof onChanged !== 'function') return null;
+
+  let channel = null;
+  try {
+    channel = new ChannelCtor(MEMORY_CHANGED_CHANNEL);
+  } catch (_) {
+    return null;
+  }
+
+  const onMessage = () => {
+    try { onChanged(); } catch (_) { /* 回调异常不影响监听 */ }
+  };
+
+  try {
+    channel.addEventListener('message', onMessage);
+  } catch (_) {
+    try { channel.close(); } catch (_e) { /* 忽略 */ }
+    return null;
+  }
+
+  return {
+    dispose() {
+      try { channel.removeEventListener('message', onMessage); } catch (_) { /* 忽略 */ }
+      try { channel.close(); } catch (_) { /* 忽略 */ }
+      channel = null;
+    }
+  };
+}
+
 /* ==========================================================================
  * 页签实现
  * ========================================================================== */
@@ -622,6 +664,16 @@ export function createMemoryTab(container, deps) {
 
   const memoryAvailable = !!bridge && MEMORY_METHODS.every((name) => typeof bridge[name] === 'function');
   const hasLlmChat = !!bridge && typeof bridge.llmChat === 'function';
+
+  // 「记忆已变更」实时刷新监听：主窗聊天成功后经 BroadcastChannel 广播，本页据此重读并刷新列表。
+  // BroadcastChannel 不可用 → null（安全降级，仅失去实时刷新，其它功能不受影响）。
+  const memoryChangeListener = memoryAvailable
+    ? createMemoryChangeListener(options.broadcastChannelCtor, () => {
+        if (!destroyed) {
+          loadState({ quiet: true }).catch(() => { /* loadState 内部已兜底 */ });
+        }
+      })
+    : null;
 
   /** 最近一次归一化后的记忆状态（仅内存） */
   let state = normalizeState(null);
@@ -1697,6 +1749,10 @@ export function createMemoryTab(container, deps) {
 
     if (exportListener) {
       try { exportListener.dispose(); } catch (_) { /* 导出监听释放失败不影响销毁 */ }
+    }
+
+    if (memoryChangeListener) {
+      try { memoryChangeListener.dispose(); } catch (_) { /* 记忆变更监听释放失败不影响销毁 */ }
     }
 
     // 丢弃内存中的对话正文与摘要引用

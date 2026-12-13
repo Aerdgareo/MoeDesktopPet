@@ -406,13 +406,12 @@ function computeBounceTarget(pos, size, win, minVisibleRatio = MIN_VISIBLE_RATIO
  *   bridge: object,
  *   models?: Array,                       // [{ id, name, url, type }]
  *   currentModelUrl?: string,
- *   onSwitchModel?: (url:string, model:object)=>void,
+ *   onSwitchModel?: (url:string, model:object, instanceId?:string)=>void,  // instanceId=「显示模型」中选中的实例
  *   onImportModel?: ()=>void,
  *   onRefreshModels?: ()=>Promise<any>|any,   // 重新加载模型清单（切换外部模型文件夹后调用）
  *   onQuit?: ()=>void,
  *   onInteractiveModeChange?: (auto:boolean)=>void,  // 勾选=自动穿透
  *   onAlwaysOnTopChange?: (value:boolean)=>void,
- *   onAlphaChange?: (alpha:number)=>void,
  *   onScaleChange?: (percent:number)=>void,
  *
  *   // —— 多实例（T8 区块 / 模型条目「＋」）——
@@ -435,7 +434,6 @@ function computeBounceTarget(pos, size, win, minVisibleRatio = MIN_VISIBLE_RATIO
  *   onImportRootChanged?: ()=>Promise<any>|any,       // 变更后回调（缺省走 onRefreshModels）
  *
  *   scalePercent?: number,
- *   alpha?: number,                                   // 透明度（0..100，默认 100）
  *   embedded?: boolean                                // 普通网页嵌入模式：不挂 body / 不建 FAB / 不拖拽（默认 false）
  * }} deps
  */
@@ -488,11 +486,6 @@ function createSettingsPanel(deps) {
   header.appendChild(closeBtn);
 
 
-  /** 透明度值收敛到 0..100 整数（非法/NaN 按 0 处理） */
-  function clampAlpha(v) {
-    return Math.min(100, Math.max(0, Math.round(Number(v) || 0)));
-  }
-
   // 缩放
   const scaleSection = el('div', 'pet-section');
   const scaleRow = el('div', 'pet-row');
@@ -510,30 +503,21 @@ function createSettingsPanel(deps) {
   scaleSection.appendChild(scaleRow);
   scaleSection.appendChild(scaleInput);
 
-  // 透明度
-  const alphaSection = el('div', 'pet-section');
-  const alphaRow = el('div', 'pet-row');
-  const alphaLabel = el('span', 'pet-label', t('general.alpha', '透明度'));
-  alphaLabel.setAttribute('data-i18n', 'general.alpha');
-  const alphaValue = el('span', 'pet-value', '100%');
-  alphaRow.appendChild(alphaLabel);
-  alphaRow.appendChild(alphaValue);
-  const alphaInput = el('input', 'pet-range');
-  alphaInput.type = 'range';
-  alphaInput.min = '0';
-  alphaInput.max = '100';
-  alphaInput.step = '1';
-  alphaInput.value = String(deps.alpha != null ? clampAlpha(deps.alpha) : 100);
-  alphaValue.textContent = `${alphaInput.value}%`;
-  alphaSection.appendChild(alphaRow);
-  alphaSection.appendChild(alphaInput);
-
-  // 模型列表
+  // 模型列表（标题行右侧带「刷新」按钮：重新扫描内置 / 外部 / 导入目录）
   const listSection = el('div', 'pet-section');
+  const listHead = el('div', 'pet-row');
   const listLabel = el('span', 'pet-label', t('general.models.title', '模型'));
   listLabel.setAttribute('data-i18n', 'general.models.title');
+  const refreshBtn = el('button', 'pet-btn', t('general.models.refresh', '刷新'));
+  refreshBtn.type = 'button';
+  refreshBtn.style.flex = 'none';
+  refreshBtn.style.padding = '4px 10px';
+  refreshBtn.textContent = t('general.models.refresh', '刷新');
+  localizeTitle(refreshBtn, 'general.models.refreshTitle', '重新扫描模型目录并刷新列表');
+  listHead.appendChild(listLabel);
+  listHead.appendChild(refreshBtn);
   const list = el('div', 'pet-list');
-  listSection.appendChild(listLabel);
+  listSection.appendChild(listHead);
   listSection.appendChild(list);
 
   // 表情 / 姿势动作（可选能力：依赖 modelLoader 暴露的循环切换 API）
@@ -775,6 +759,59 @@ function createSettingsPanel(deps) {
   switchSection.appendChild(topSwitch);
   switchSection.appendChild(penetrateSwitch);
 
+  // 开机自启（C-AUTOSTART@1）：注册表是唯一真源，进面板时回读真实状态
+  const autostartSwitch = el('label', 'pet-switch');
+  autostartSwitch.dataset.role = 'autostart-switch';
+  const autostartCheckbox = el('input');
+  autostartCheckbox.type = 'checkbox';
+  autostartCheckbox.dataset.role = 'autostart-checkbox';
+  autostartSwitch.appendChild(autostartCheckbox);
+  const autostartText = el('span', undefined, t('general.window.autostart', '开机自启'));
+  autostartText.setAttribute('data-i18n', 'general.window.autostart');
+  autostartSwitch.appendChild(autostartText);
+  switchSection.appendChild(autostartSwitch);
+
+  const autostartSupported = !!caps.autostart
+    && !!bridge
+    && typeof bridge.getAutostart === 'function'
+    && typeof bridge.setAutostart === 'function';
+  if (!autostartSupported) {
+    autostartSwitch.dataset.disabled = '1';
+    autostartCheckbox.disabled = true;
+    localizeTitle(autostartSwitch, 'general.window.autostartUnsupported', '当前外壳不支持开机自启');
+  } else {
+    // 回读系统状态（失败保持未勾选，不伪造状态）
+    Promise.resolve()
+      .then(() => bridge.getAutostart())
+      .then((on) => {
+        if (destroyed) return;
+        autostartCheckbox.checked = on === true;
+      })
+      .catch(() => { /* 读取失败：保持默认未勾选 */ });
+
+    autostartCheckbox.addEventListener('change', async () => {
+      const next = autostartCheckbox.checked;
+      autostartCheckbox.disabled = true;
+      let ok = false;
+      try {
+        ok = (await bridge.setAutostart(next)) === true;
+      } catch (_) {
+        ok = false;
+      }
+      autostartCheckbox.disabled = false;
+      if (destroyed) return;
+      if (!ok) {
+        // 失败回滚勾选并提示（不静默假装成功）
+        autostartCheckbox.checked = !next;
+        setStatus(t('general.window.autostartFailed', '设置开机自启失败'));
+        return;
+      }
+      setStatus(next
+        ? t('general.window.autostartOn', '已开启开机自启')
+        : t('general.window.autostartOff', '已关闭开机自启'));
+    });
+  }
+
   if (!caps.alwaysOnTop) {
     topSwitch.dataset.disabled = '1';
     topCheckbox.disabled = true;
@@ -865,7 +902,6 @@ function createSettingsPanel(deps) {
   panel.appendChild(header);
 
   panel.appendChild(scaleSection);
-  panel.appendChild(alphaSection);
   panel.appendChild(listSection);
   panel.appendChild(exprCtl.section);
   panel.appendChild(poseCtl.section);
@@ -1000,7 +1036,11 @@ function createSettingsPanel(deps) {
         setStatus(t('general.models.switching', `正在切换：${m.name}…`, { name: m.name }));
         renderList();
         if (typeof deps.onSwitchModel === 'function') {
-          deps.onSwitchModel(m.url, m);
+          // 目标实例 =「显示模型」里选中的那个（优先面板本地乐观选中，其次快照回推值）
+          const selectedId = (instancePanelCtrl && typeof instancePanelCtrl.getActiveId === 'function')
+            ? instancePanelCtrl.getActiveId()
+            : activeInstanceId;
+          deps.onSwitchModel(m.url, m, selectedId || '');
         } else if (modelLoader && modelLoader.switchModel) {
           modelLoader.switchModel(m.url);
         }
@@ -1058,6 +1098,10 @@ function createSettingsPanel(deps) {
             delBtn.setAttribute('data-i18n', 'general.models.confirmDelete');
             delBtn.textContent = t('general.models.confirmDelete', '确认删除');
             delBtn.classList.add('is-armed');
+            // 特别提示（用户要求）：删除模型会彻底删除模型存放路径里的本地文件，不可恢复。
+            // deleteWarn 键已加入 i18n.general.js 的 zh/en 词表；此处第四参数为兜底文案。
+            setStatus(t('general.models.deleteWarn',
+              '注意：确认后会彻底删除本地文件（不可恢复）：{name}', { name: m.name }));
             clearTimeout(timer);
             timer = setTimeout(reset, 3000); // 3 秒未确认 → 自动复位
             return;
@@ -1092,10 +1136,24 @@ function createSettingsPanel(deps) {
     if (typeof deps.onScaleChange === 'function') deps.onScaleChange(percent);
   });
 
-  alphaInput.addEventListener('input', () => {
-    const alpha = clampAlpha(alphaInput.value);
-    alphaValue.textContent = `${alpha}%`;
-    if (typeof deps.onAlphaChange === 'function') deps.onAlphaChange(alpha);
+  // 「刷新」按钮：重新扫描模型目录（内置 / 外部 / 导入），等上层回推新清单后恢复可用
+  let refreshingModels = false;
+  refreshBtn.addEventListener('click', async () => {
+    if (refreshingModels) return;
+    refreshingModels = true;
+    refreshBtn.disabled = true;
+    refreshBtn.textContent = t('general.models.refreshing', '刷新中…');
+    setStatus(t('general.models.refreshing', '刷新中…'));
+    try {
+      if (typeof deps.onRefreshModels === 'function') await deps.onRefreshModels();
+      setStatus(t('general.models.refreshed', '模型列表已刷新'));
+    } catch (err) {
+      setStatus(t('general.models.refreshFailed', '刷新失败：') + ((err && err.message) || err));
+    } finally {
+      refreshingModels = false;
+      refreshBtn.disabled = false;
+      refreshBtn.textContent = t('general.models.refresh', '刷新');
+    }
   });
 
   topCheckbox.addEventListener('change', () => {
@@ -1388,6 +1446,12 @@ penetrateCheckbox.addEventListener('change', () => {
   let instancePanelCtrl = null;
   let importRootPanelCtrl = null;
   let pendingInstances = null;      // 区块就绪前的 setInstances 调用：{ list, activeId }
+  /**
+   * 「显示模型」当前选中的实例 id（活动实例）。
+   * 模型列表点击切换时一并下发，确保只替换「显示模型」里选中的那一个，
+   * 而不是主窗口侧的默认（第一个）实例。
+   */
+  let activeInstanceId = null;
   let pendingInstanceLimit = null;  // 区块就绪前的 setInstanceLimit 调用
   let pendingRainConfig = null;     // 区块就绪前的 setRainConfig 调用
   let pendingEffectsConfig = null;  // 区块就绪前的 setEffectsConfig 调用
@@ -1557,7 +1621,11 @@ penetrateCheckbox.addEventListener('change', () => {
     build: (factory) => factory({
       instances: Array.isArray(deps.instances) ? deps.instances : undefined,
       limit: instanceLimit,
-      onSelect: deps.onSelectInstance,
+      onSelect: (id) => {
+        // 本地先记录（PetState 回推前也能作为切换目标）；再转发宿主回调
+        activeInstanceId = id || activeInstanceId;
+        if (typeof deps.onSelectInstance === 'function') deps.onSelectInstance(id);
+      },
       onRemove: deps.onRemoveInstance
     }),
     onReady: (ctrl) => {
@@ -1712,12 +1780,6 @@ penetrateCheckbox.addEventListener('change', () => {
       scaleInput.value = String(p);
       scaleValue.textContent = `${p}%`;
     },
-    /** 回显透明度（0..100，来自 PetState.alpha） */
-    setAlphaValue(alpha) {
-      const v = clampAlpha(alpha);
-      alphaInput.value = String(v);
-      alphaValue.textContent = `${v}%`;
-    },
     /** 穿透开关勾选状态（true = 自动穿透） */
     setPenetrateChecked(auto) {
       penetrateCheckbox.checked = !!auto;
@@ -1739,11 +1801,17 @@ penetrateCheckbox.addEventListener('change', () => {
      * @param {string|null} [activeId]
      */
     setInstances(list, activeId) {
+      const arr = Array.isArray(list) ? list : [];
+      // 记录选中实例（L1449 已声明）：优先显式 activeId，其次列表 active 标记
+      // → 模型列表点击时据此把切换目标限定为「显示模型」里选中的那一个
+      activeInstanceId = (typeof activeId === 'string' && activeId)
+        ? activeId
+        : ((arr.find((x) => x && x.active) || {}).id || null);
       if (instancePanelCtrl) {
-        instancePanelCtrl.setInstances(list, activeId);
+        instancePanelCtrl.setInstances(arr, activeId);
         return;
       }
-      pendingInstances = { list, activeId };
+      pendingInstances = { list: arr, activeId };
     },
     /**
      * 设置同显实例上限（转发 instancePanel.setLimit），并同步「＋」按钮提示文案。

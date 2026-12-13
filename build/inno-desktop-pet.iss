@@ -2,7 +2,7 @@
 ; 用 win-unpacked（electron-builder 产出的解包目录）作为载荷。
 ; 覆盖升级：安装前检测旧版 DesktopPetWeb/DesktopPet，静默卸载并清理旧默认目录/进程/快捷方式。
 
-#define AppVer "2.0.0"
+#define AppVer "2.1.4"
 
 ; 可用 ISCC /DSRC=... /DARCH=... 覆盖（默认 x64）；x86 用 /DSRC=win-ia32-unpacked /DARCH=x86
 #ifndef SRC
@@ -17,8 +17,8 @@ AppId={{8E2A5C41-7B3D-4F9A-8C21-5D6E7F8091A2}
 AppName=MoeDesktopPet
 AppVersion={#AppVer}
 AppPublisher=Aerdgareo
-VersionInfoVersion=2.0.0.0
-VersionInfoProductVersion=2.0.0
+VersionInfoVersion=2.1.4.0
+VersionInfoProductVersion=2.1.4
 VersionInfoProductName=MoeDesktopPet
 VersionInfoCompany=Aerdgareo
 VersionInfoDescription=MoeDesktopPet 安装程序

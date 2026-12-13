@@ -11,7 +11,7 @@
  *       bubbleStrokeColor→ 文字外色（描边 + 多层阴影）
  *       bubbleFontFamily → 字体
  *       bubbleFontSize   → 字号（12–48 整数，默认 18）
- *       bubbleStrokeWidth→ 描边宽度（0–4，且 ≤fontSize/8，默认 0.4；0 = 无描边）
+ *       bubbleStrokeWidth→ 描边宽度（0–2，且 ≤fontSize/8，默认 0.4；0 = 无描边）
  *     缺失/非法一律回退 DEFAULT_BUBBLE_STYLE。
  *  4. 清晰度（R5/R3，见 applyStyle 注释）：整数像素定位、整数阴影偏移、
  *     `-webkit-font-smoothing:antialiased` + `text-rendering:geometricPrecision`；
@@ -19,7 +19,8 @@
  *  5. 描边宽度使用 C-CHAT-PREFS@3 的 `normalizeStrokeWidth(raw, fontSize)` 同式归一：
  *     `0 → -webkit-text-stroke:0 transparent + text-shadow:none`（完全无描边）；
  *     `>0（含默认 0.4）→ 外色描边 + 8 方向 ±1px 阴影 + 1px 柔化外圈`（小数值同样保留阴影）。
- *  6. 跟随当前活动桌宠：水平居中后 clamp 到可视区域，垂直贴底（尽量靠近屏幕下端）且不越界。
+ *  6. 跟随当前活动桌宠：水平居中后 clamp 到可视区域；垂直优先置于桌宠上方（整体上移，
+ *     避免气泡落在屏幕下方），上方空间不足时回退到桌宠下方，且始终不遮挡桌宠本体、不越出视口上边界。
  *  7. 文本超长截断并在末尾追加 `…`；显示后按文本长度定时隐藏（4–20s）；新消息替换旧气泡并重置计时。
  *
  * 对外提供两种构造器（互相兼容、共享同一底层实现）：
@@ -54,9 +55,14 @@ const BUBBLE_POSITION_THROTTLE_MS = 100;
 const BUBBLE_HIDE_MIN_MS = 4000;
 const BUBBLE_HIDE_MAX_MS = 20000;
 const BUBBLE_HIDE_MS_PER_CHAR = 120;
-/** 气泡与视口边缘、锚点之间的最小间距（px） */
+/** 气泡与视口边缘之间的最小留白（px） */
 const BUBBLE_EDGE_GAP = 8;
-const BUBBLE_ANCHOR_GAP = 6;
+/**
+ * 气泡与人物锚点之间的间距（px）。
+ * 负值 = 允许气泡轻微压入锚点包围盒，用于抵消 Live2D 模型画布的透明边距，使文字视觉上更贴近人物。
+ * 2026-12-05 用户要求「再靠近点」：6 → -12。
+ */
+const BUBBLE_ANCHOR_GAP = -12;
 
 /** #rrggbb 颜色校验 */
 const BUBBLE_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
@@ -73,6 +79,49 @@ function clampNumber(value, min, max) {
   if (value < min) return min;
   if (value > max) return max;
   return value;
+}
+
+/**
+ * 计算气泡摆放位置（纯函数，便于单测）。
+ *
+ * 水平：气泡放在桌宠人物的「对侧」，始终与人物相邻而不覆盖人物本体——
+ *  - 人物中心位于屏幕右半 → 气泡放到人物左侧，气泡右缘 = 人物左缘 - 间距；
+ *  - 人物中心位于屏幕左半 → 镜像到人物右侧，气泡左缘 = 人物右缘 + 间距。
+ *  人物跨过屏幕中线拖动时自动切换侧别；最终钳制到视口内（左右边界留 EDGE_GAP）。
+ *
+ * 垂直：与人物「中下部/腿边」对齐——以人物高度 85% 处为气泡垂直中心，再钳制到视口内。
+ *
+ * @param {{x:number,y:number,width:number,height:number}} anchor 人物包围盒（主窗视口坐标）
+ * @param {{width:number,height:number}} viewport 视口尺寸
+ * @param {number} bubbleW 气泡宽度
+ * @param {number} bubbleH 气泡高度
+ * @returns {{left:number,top:number}} 取整后的 left/top（px）
+ */
+function computeBubblePlacement(anchor, viewport, bubbleW, bubbleH) {
+  const width = Math.max(0, Number(viewport && viewport.width) || 0);
+  const height = Math.max(0, Number(viewport && viewport.height) || 0);
+  const w = Math.max(0, Number(bubbleW) || 0);
+  const h = Math.max(0, Number(bubbleH) || 0);
+  const centerX = anchor.x + anchor.width / 2;
+  const maxLeft = Math.max(BUBBLE_EDGE_GAP, width - w - BUBBLE_EDGE_GAP);
+
+  let left;
+  if (centerX >= width / 2) {
+    // 人物在右半屏 → 气泡贴人物左侧
+    left = anchor.x - BUBBLE_ANCHOR_GAP - w;
+  } else {
+    // 人物在左半屏 → 气泡贴人物右侧（镜像）
+    left = anchor.x + anchor.width + BUBBLE_ANCHOR_GAP;
+  }
+  left = clampNumber(left, BUBBLE_EDGE_GAP, maxLeft);
+
+  // 垂直：与人物「中下部/腿边」对齐（人物高度 85% 处居中气泡），更贴近人物下方
+  const anchorLowerY = anchor.y + anchor.height * 0.85;
+  const topRaw = anchorLowerY - h / 2;
+  const maxTop = Math.max(BUBBLE_EDGE_GAP, height - h - BUBBLE_EDGE_GAP);
+  const top = Math.min(maxTop, Math.max(BUBBLE_EDGE_GAP, topRaw));
+
+  return { left: Math.round(left), top: Math.round(top) };
 }
 
 /**
@@ -101,12 +150,16 @@ function normalizeColor(value, fallback) {
 
 /**
  * 归一字体：非空字符串且截断到上限，否则默认。
+ * 注册表字体别名（`Microsoft YaHei & Microsoft YaHei UI`）里的 `&` 会让 CSS 整条声明失效，
+ * 故只保留首个 `&` 之前的族名（与 bridge / 后端同式）。
  * @param {*} value
  * @returns {string}
  */
 function normalizeFontFamily(value) {
   if (typeof value !== 'string') return DEFAULT_BUBBLE_STYLE.fontFamily;
-  const trimmed = truncateByCodePoints(value.trim(), BUBBLE_FONT_FAMILY_MAX);
+  const cut = value.search(/[&＆]/);
+  const head = cut === -1 ? value : value.slice(0, cut);
+  const trimmed = truncateByCodePoints(head.trim(), BUBBLE_FONT_FAMILY_MAX);
   return trimmed || DEFAULT_BUBBLE_STYLE.fontFamily;
 }
 
@@ -125,19 +178,19 @@ function normalizeFontSize(value) {
 /**
  * 归一描边宽度（C-CHAT-PREFS@3 / C-BUBBLE@3 冻结纯函数，必须与后端/bridge 同式）：
  *  - 非 number / 非有限数 → 默认 0.4；
- *  - 先钳 0..4；
+ *  - 先钳 0..2；
  *  - 再与字号联动钳制：min(w, fontSize/8)，字号非法 → 18；
- *  - 四舍五入保留 1 位小数（0 合法）。
+ *  - 四舍五入保留 2 位小数（0 合法）。
  * @param {*} raw
  * @param {number} fontSize
  * @returns {number} 实际生效描边宽度（px）
  */
 function normalizeStrokeWidth(raw, fontSize) {
   let width = (typeof raw === 'number' && Number.isFinite(raw)) ? raw : DEFAULT_BUBBLE_STYLE.strokeWidth;
-  width = clampNumber(width, 0, 4);
+  width = clampNumber(width, 0, 2);
   const fs = normalizeFontSize(fontSize);
   width = Math.min(width, fs / 8);
-  return Math.round(width * 10) / 10;
+  return Math.round(width * 100) / 100;
 }
 
 /**
@@ -459,7 +512,9 @@ function createBubbleCore(deps = {}) {
   }
 
   /**
-   * 根据锚点重新定位：水平居中并 clamp 到可视区；垂直贴底（锚点下方），不越界。
+   * 根据人物锚点重新定位气泡：放在人物「对侧」（右半屏 → 左侧，左半屏 → 右侧），
+   * 垂直与人物中下部对齐，最终钳制到视口内，不覆盖人物本体。
+   * 具体摆放计算见纯函数 `computeBubblePlacement`，便于单测。
    * 锚点缺失 → 直接隐藏（无桌宠时不显示悬浮气泡）。
    * 所有写入的 left/top 均取整（R5.1：半像素定位会导致文字整体发虚）。
    */
@@ -473,13 +528,9 @@ function createBubbleCore(deps = {}) {
     const viewport = safeViewport();
     const bw = Number(root.offsetWidth) || 0;
     const bh = Number(root.offsetHeight) || 0;
-    const centerX = anchor.x + anchor.width / 2;
-    const maxLeft = Math.max(BUBBLE_EDGE_GAP, viewport.width - bw - BUBBLE_EDGE_GAP);
-    const left = clampNumber(centerX - bw / 2, BUBBLE_EDGE_GAP, maxLeft);
-    let top = Math.min(anchor.y + anchor.height + BUBBLE_ANCHOR_GAP, viewport.height - bh - BUBBLE_EDGE_GAP);
-    top = Math.max(top, BUBBLE_EDGE_GAP);
-    root.style.left = `${Math.round(left)}px`;
-    root.style.top = `${Math.round(top)}px`;
+    const placement = computeBubblePlacement(anchor, viewport, bw, bh);
+    root.style.left = `${placement.left}px`;
+    root.style.top = `${placement.top}px`;
   }
 
   /** 定时隐藏：到时直接隐藏（避免依赖 CSS transition 在透明窗口下的表现差异） */
@@ -694,5 +745,5 @@ function createBubbleLayer(deps = {}) {
   };
 }
 
-export { createChatBubble, createBubbleLayer, normalizeStrokeWidth, DEFAULT_BUBBLE_STYLE };
+export { createChatBubble, createBubbleLayer, computeBubblePlacement, normalizeStrokeWidth, DEFAULT_BUBBLE_STYLE };
 export default createChatBubble;

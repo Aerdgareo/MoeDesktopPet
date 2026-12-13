@@ -162,6 +162,7 @@ export function normalizePetState(raw) {
       expressions: { names: [], index: 0 },
       poses: { names: [], index: 0 },
       importRoot: null,
+      externalDirs: [],
       status: ''
     };
   }
@@ -185,6 +186,12 @@ export function normalizePetState(raw) {
     expressions: normalizeCyclePair(o.expressions),
     poses: normalizeCyclePair(o.poses),
     importRoot: typeof o.importRoot === 'string' ? o.importRoot : null,
+    // 外部模型文件夹（主窗口快照 externalDirs；旧版本无该字段 → 空数组）
+    externalDirs: Array.isArray(o.externalDirs)
+      ? o.externalDirs
+        .filter((d) => d && typeof d === 'object' && typeof d.path === 'string' && d.path)
+        .map((d) => ({ id: String(d.id || ''), path: String(d.path) }))
+      : [],
     status: typeof o.status === 'string' ? o.status : ''
   };
 }
@@ -284,6 +291,29 @@ export function createRemoteAdapters(deps) {
     return true;
   }
 
+  /**
+   * 触发一条命令后等待 PetState 回填（总线是 fire-and-forget，结果经快照最终一致）。
+   * 每 120ms 检查一次，超时即返回最后一次检查结果（不阻塞 UI 太久）。
+   *
+   * @param {() => boolean} predicate 条件
+   * @param {number} [timeoutMs] 超时（默认 3000ms）
+   * @returns {Promise<boolean>} 条件最终是否成立
+   */
+  async function waitFor(predicate, timeoutMs = 3000) {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      try {
+        if (predicate()) return true;
+      } catch (_) { /* 忽略单次检查异常 */ }
+      await new Promise((resolve) => setTimeout(resolve, 120));
+    }
+    try {
+      return !!predicate();
+    } catch (_) {
+      return false;
+    }
+  }
+
   // —— 远程 modelLoader 代理 ——
   // 只读方法读取本模块缓存的 PetState 快照；写方法经总线命令下发给主窗口执行。
   // `ui/settingsPanel.js` 的 createCycleControl（readCycleNames/readCycleIndex/
@@ -335,8 +365,8 @@ export function createRemoteAdapters(deps) {
   };
 
   // —— 远程 bridge 门面（供 settingsPanel / importRootPanel 使用）——
-  // 能力按「总线命令是否可完成」裁剪：外部模型文件夹增删无对应命令 → 关闭；
-  // 导入根目录提供 pick-import-root → 开启（读取值来自 PetState.importRoot）。
+  // 外部模型文件夹与导入根目录均经窗口总线命令完成（主窗口执行后回填 PetState）；
+  // 读取值来自 PetState 快照（importRoot / externalDirs），不在设置窗口本地持久化。
   const bridgeFacade = {
     capabilities: {
       interactive: true,
@@ -345,7 +375,7 @@ export function createRemoteAdapters(deps) {
       modelList: true,
       importModel: true,
       deleteModel: true,
-      externalModelsDir: false,
+      externalModelsDir: true,
       importRoot: true,
       windowBus: true
     },
@@ -357,22 +387,44 @@ export function createRemoteAdapters(deps) {
     pickImportRoot() {
       return send('pick-import-root', {});
     },
-    /** 恢复默认导入位置：总线未提供命令 → 明确拒绝，UI 给出提示 */
-    clearImportRoot() {
-      return Promise.reject(new Error('当前不支持恢复默认模型存放目录'));
+    /** 恢复默认导入位置（clear-import-root 命令；等待快照回填为 null） */
+    async clearImportRoot() {
+      const ok = await send('clear-import-root', {});
+      if (!ok) throw new Error('当前外壳不支持恢复默认模型存放目录');
+      const cleared = await waitFor(() => !state.importRoot, 3000);
+      if (!cleared) throw new Error('恢复默认模型存放目录失败（配置未变化）');
+      return null;
     },
-    // 外部模型文件夹：总线未定义增删命令 → 全部降级为空操作（capabilities 已关闭）
+    /** 读取全部外部模型文件夹：来自 PetState.externalDirs */
     getExternalModelsDirs() {
-      return Promise.resolve([]);
+      return Promise.resolve(state.externalDirs.slice());
     },
-    pickExternalModelsDir() {
-      return Promise.resolve(null);
+    /** 选择外部模型文件夹（追加）：主窗口弹框后回填 externalDirs，本窗口等快照更新 */
+    async pickExternalModelsDir() {
+      const before = state.externalDirs.map((d) => d.path).join('\n');
+      const ok = await send('pick-external-model-dir', {});
+      if (!ok) return null;
+      const changed = await waitFor(
+        () => state.externalDirs.map((d) => d.path).join('\n') !== before,
+        3000
+      );
+      // 用户取消（无变化）时也返回当前列表，UI 刷新后提示「未添加」即可
+      return changed ? state.externalDirs.slice() : null;
     },
-    removeExternalModelsDir() {
-      return Promise.resolve(null);
+    /** 删除指定外部模型文件夹（id 或路径），等待快照移除该条目 */
+    async removeExternalModelsDir(idOrPath) {
+      const target = typeof idOrPath === 'string' ? idOrPath.trim() : '';
+      if (!target) return state.externalDirs.slice();
+      const ok = await send('remove-external-model-dir', { idOrPath: target });
+      if (!ok) return state.externalDirs.slice();
+      await waitFor(() => !state.externalDirs.some((d) => d.id === target || d.path === target), 3000);
+      return state.externalDirs.slice();
     },
-    clearExternalModelsDirs() {
-      return Promise.resolve(false);
+    /** 清空全部外部模型文件夹 */
+    async clearExternalModelsDirs() {
+      const ok = await send('clear-external-model-dirs', {});
+      if (!ok) return false;
+      return waitFor(() => state.externalDirs.length === 0, 3000);
     },
     /** 置顶：兼容 settingsPanel 的 bridge 回退路径 */
     setAlwaysOnTop(value) {

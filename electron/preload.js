@@ -562,6 +562,19 @@ contextBridge.exposeInMainWorld('petAPI', {
   },
 
   /**
+   * 显式读取明文 API Key（仅供设置页「小眼睛」回显；不落日志）。
+   * @returns {Promise<string>} 明文 key；失败 → ''
+   */
+  getLlmApiKey: async () => {
+    try {
+      const key = await ipcRenderer.invoke('pet:get-llm-api-key');
+      return typeof key === 'string' ? key : '';
+    } catch (_err) {
+      return '';
+    }
+  },
+
+  /**
    * 局部更新 LLM 配置（apiKey 省略 = 保持；'' = 清除；非空 = 更新）。
    * 安全：不打印 patch（可能含 key）。
    * @param {{baseUrl?:string,apiKey?:string,model?:string}} patch
@@ -605,6 +618,54 @@ contextBridge.exposeInMainWorld('petAPI', {
     } catch (_err) {
       return { ok: false, error: '聊天请求失败' };
     }
+  },
+
+  /**
+   * 流式发起对话（C-LLM-STREAM@1）：结果统一由 `onChatStream` 的终态事件回传。
+   * @param {Array<{role:string,content:string}>} messages
+   * @param {string} requestId 前端生成的请求 id（用于过滤分片归属）
+   */
+  llmChatStream: async (messages, requestId) => {
+    try {
+      await ipcRenderer.invoke('pet:llm-chat-stream', messages, requestId);
+    } catch (_err) {
+      // 结果由事件回传；此处不抛错
+    }
+  },
+
+  /** 订阅流式聊天事件（分片 `{delta}` / 终态 `{done:true, ok, content|error}`） */
+  onChatStream: (callback) => subscribeChannel('pet:chat-stream', callback),
+
+  /** 把桌宠主窗口提到置顶层（气泡需压在聊天输入条窗口之上） */
+  raisePetWindow: async () => {
+    try {
+      await ipcRenderer.invoke('pet:raise-pet-window');
+    } catch (_err) { /* 静默 */ }
+  },
+
+  /** 读取开机自启状态（C-AUTOSTART@1）；失败 → false */
+  getAutostart: async () => {
+    try {
+      return (await ipcRenderer.invoke('pet:get-autostart')) === true;
+    } catch (_err) {
+      return false;
+    }
+  },
+
+  /** 设置开机自启（C-AUTOSTART@1）；失败 → false */
+  setAutostart: async (enabled) => {
+    try {
+      return (await ipcRenderer.invoke('pet:set-autostart', enabled === true)) === true;
+    } catch (_err) {
+      return false;
+    }
+  },
+
+  /** 上报一条前端异常（C-FRONTEND-LOG@1）：由主进程落盘，失败静默 */
+  logFrontendError: async (payload) => {
+    try {
+      await ipcRenderer.invoke('pet:log-frontend-error', payload);
+    } catch (_err) { /* 静默 */ }
   },
 
   // —— 大模型列模型（C-LLM@2.2）与设置窗口主题（C-THEME@1）——

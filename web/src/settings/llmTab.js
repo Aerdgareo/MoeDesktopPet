@@ -116,6 +116,13 @@ const TEXT_PREFS_LOADED = '角色设定已加载。';
 const TEXT_PREFS_LOAD_FAIL_PREFIX = '读取角色设定失败：';
 const TEXT_PREFS_SAVING = '正在保存角色设定…';
 const TEXT_PREFS_OK = '角色设定已保存。';
+
+/**
+ * 「小眼睛」图标（线性风格，currentColor 描边，不使用 emoji）：
+ * ICON_EYE = 明文可见；ICON_EYE_OFF = 已隐藏（眼睛 + 斜杆）。
+ */
+const ICON_EYE = '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.2 12S5.8 5.5 12 5.5 21.8 12 21.8 12 18.2 18.5 12 18.5 2.2 12 2.2 12z"/><circle cx="12" cy="12" r="3.2"/></svg>';
+const ICON_EYE_OFF = '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 3l18 18"/><path d="M6.7 6.9C3.7 8.8 2.2 12 2.2 12s3.6 6.5 9.8 6.5c1.7 0 3.2-.4 4.6-1.1"/><path d="M9.9 5.8c.7-.2 1.4-.3 2.1-.3 6.2 0 9.8 6.5 9.8 6.5s-.8 1.5-2.3 3"/><path d="M9.9 9.9a3 3 0 004.2 4.2"/></svg>';
 const TEXT_PREFS_FAIL = '保存角色设定失败，请稍后重试。';
 
 /**
@@ -202,9 +209,10 @@ const LLM_MESSAGES = {
     'llm.key.clear': TEXT_CLEAR_KEY,
     'llm.key.revealShow': TEXT_KEY_REVEAL_SHOW,
     'llm.key.revealHide': TEXT_KEY_REVEAL_HIDE,
-    'llm.key.savedMasked': '已保存：{mask}（仅掩码，不提供明文回读）',
-    'llm.key.saved': '已配置 API Key（仅显示掩码）',
-    'llm.key.placeholderSavedMasked': '已保存（{mask}）；留空则保持不变',
+    'llm.key.savedMasked': '已保存：{mask}（点击眼睛可查看明文）',
+    'llm.key.saved': '已配置 API Key（点击眼睛可查看明文）',
+    'llm.key.revealFail': '无法读取明文 Key，请重新输入后保存',
+    'llm.key.placeholderSavedMasked': '已保存；留空则保持不变',
     'llm.key.placeholderSaved': '已配置；留空则保持不变',
     'llm.key.placeholderInput': '输入 API Key（仅提交后端保存）',
     'llm.key.unavailablePrefix': '不可用：',
@@ -276,9 +284,10 @@ const LLM_MESSAGES = {
     'llm.key.clear': 'Clear key',
     'llm.key.revealShow': 'Show plain text',
     'llm.key.revealHide': 'Hide plain text',
-    'llm.key.savedMasked': 'Saved: {mask} (mask only, no plaintext readback)',
-    'llm.key.saved': 'API key configured (mask only)',
-    'llm.key.placeholderSavedMasked': 'Saved ({mask}); leave blank to keep it',
+    'llm.key.savedMasked': 'Saved: {mask} (click the eye to show plain text)',
+    'llm.key.saved': 'API key configured (click the eye to show plain text)',
+    'llm.key.revealFail': 'Unable to read the plaintext key; enter it again and save',
+    'llm.key.placeholderSavedMasked': 'Saved; leave blank to keep it',
     'llm.key.placeholderSaved': 'Configured; leave blank to keep it',
     'llm.key.placeholderInput': 'Enter an API key (sent to the backend only)',
     'llm.key.unavailablePrefix': 'Unavailable: ',
@@ -459,6 +468,7 @@ function ensureStyle() {
   .llm-key-row { display: flex; align-items: center; gap: 8px; }
   .llm-key-row > input { flex: 1 1 auto; min-width: 0; }
   .llm-eye { padding: 4px 10px; font: inherit; line-height: 1; color: inherit; background: var(--llm-btn-bg, rgba(127, 127, 127, 0.14)); border: 1px solid var(--llm-border, rgba(127, 127, 127, 0.32)); border-radius: 6px; cursor: pointer; }
+  .llm-eye svg { display: block; width: 16px; height: 16px; }
   .llm-eye:hover:not([disabled]) { background: var(--llm-btn-bg-hover, rgba(127, 127, 127, 0.26)); }
   .llm-eye[disabled] { opacity: 0.5; cursor: not-allowed; }
   .llm-provider-badge { display: inline-block; padding: 1px 8px; font-size: 11px; line-height: 18px; border-radius: 10px; color: var(--llm-ok, #2f9e44); border: 1px solid var(--llm-ok, #2f9e44); background: transparent; }
@@ -588,6 +598,13 @@ export function createLlmTab(container, deps) {
   let fetchBusy = false;
   /** 明文态（会话级，不持久化；无超时） */
   let keyRevealed = false;
+  /**
+   * 输入框当前「展示的已保存 Key」原值（掩码或明文）。
+   * 与 keyInput.value 相等即表示展示态（非用户新输入），保存差分必须忽略它。
+   */
+  let storedDisplayValue = '';
+  /** 已保存 Key 的明文缓存（仅在用户点眼睛后填充；保存/清除即失效） */
+  let plainKeyCache = '';
   /** 事件绑定记录，便于 dispose 精确解绑 */
   const listeners = [];
 
@@ -717,7 +734,8 @@ export function createLlmTab(container, deps) {
   keyInput.autocomplete = 'new-password';
   keyInput.spellcheck = false;
   keyInput.name = 'pet-llm-api-key';
-  const keyRevealBtn = el('button', 'llm-eye', '👁');
+  const keyRevealBtn = el('button', 'llm-eye');
+  keyRevealBtn.innerHTML = ICON_EYE;
   keyRevealBtn.type = 'button';
   keyRevealBtn.dataset.role = 'llm-key-reveal';
   keyRevealBtn.setAttribute('aria-pressed', 'false');
@@ -890,11 +908,24 @@ export function createLlmTab(container, deps) {
     }
   }
 
+  /**
+   * 输入框当前是否在「展示已保存 Key」（掩码或明文），而非用户新输入。
+   * 展示态的值不参与保存差分，否则会把掩码/明文当成新 Key 提交。
+   */
+  function isStoredDisplay() {
+    return storedDisplayValue !== '' && keyInput.value === storedDisplayValue;
+  }
+
+  /** 当前用户实际新输入（展示态 → 视为空） */
+  function currentKeyText() {
+    return isStoredDisplay() ? '' : keyInput.value;
+  }
+
   /** 当前表单快照签名：仅内存去重使用，绝不落日志/存储（含明文 Key 仅在比较时短暂存在） */
   function currentSig() {
     const baseUrl = baseUrlInput.value.trim();
     const model = modelInput.value.trim();
-    const keyText = keyInput.value;
+    const keyText = currentKeyText();
     return JSON.stringify({ baseUrl, model, apiKey: keyText.length > 0 ? keyText : '' });
   }
 
@@ -902,7 +933,7 @@ export function createLlmTab(container, deps) {
   function buildPatch() {
     const baseUrl = baseUrlInput.value.trim();
     const model = modelInput.value.trim();
-    const keyText = keyInput.value;
+    const keyText = currentKeyText();
     /** @type {{baseUrl?: string, model?: string, apiKey?: string}} */
     const patch = {};
     if (baseUrl !== (lastConfig.baseUrl || '')) patch.baseUrl = baseUrl;
@@ -913,12 +944,84 @@ export function createLlmTab(container, deps) {
 
   /** 刷新「小眼睛」可用态与明文/密码显示 */
   function applyRevealState() {
-    keyInput.type = keyRevealed ? 'text' : 'password';
+    // 展示态（掩码/明文都是字面文本）必须用 text；只有用户新输入才用 password 隐藏
+    keyInput.type = (keyRevealed || isStoredDisplay()) ? 'text' : 'password';
     keyRevealBtn.setAttribute('aria-pressed', keyRevealed ? 'true' : 'false');
     const label = keyRevealed ? TEXT_KEY_REVEAL_HIDE : TEXT_KEY_REVEAL_SHOW;
     keyRevealBtn.setAttribute('aria-label', label);
     keyRevealBtn.title = label;
-    keyRevealBtn.textContent = keyRevealed ? '🙈' : '👁';
+    keyRevealBtn.innerHTML = keyRevealed ? ICON_EYE : ICON_EYE_OFF;
+  }
+
+  /**
+   * 按「已保存 Key」状态重绘输入框展示：未配置 → 空；隐藏态 → 固定 8 星掩码；
+   * 明文态 → 明文（缓存缺失则回落掩码，保证不会出现空框）。
+   */
+  function syncStoredKeyDisplay() {
+    const masked = safeMaskedValue(lastConfig.apiKeyMasked);
+    const configured = lastConfig.hasKey === true || masked.length > 0;
+    if (!configured) {
+      storedDisplayValue = '';
+      plainKeyCache = '';
+      keyRevealed = false;
+      keyInput.value = '';
+      applyRevealState();
+      return;
+    }
+    if (keyRevealed && plainKeyCache) {
+      storedDisplayValue = plainKeyCache;
+    } else {
+      keyRevealed = false;
+      storedDisplayValue = masked;
+    }
+    keyInput.value = storedDisplayValue;
+    applyRevealState();
+  }
+
+  /**
+   * 「小眼睛」：在固定 8 星掩码与明文之间切换。
+   *
+   * 明文只能由后端**显式回读**（用户点击才发生）；回读失败保持掩码并提示，
+   * 绝不把失败信息里的任何细节写进日志。
+   * @returns {Promise<void>}
+   */
+  async function handleToggleKeyReveal() {
+    if (destroyed) return;
+    if (keyRevealed) {
+      // 回隐：展示态恢复掩码；用户新输入则仅切回 password
+      keyRevealed = false;
+      if (isStoredDisplay() || keyInput.value === '') syncStoredKeyDisplay();
+      else applyRevealState();
+      return;
+    }
+    const masked = safeMaskedValue(lastConfig.apiKeyMasked);
+    const configured = lastConfig.hasKey === true || masked.length > 0;
+    if (!configured || currentKeyText().length > 0) {
+      // 未配置 / 用户正在输入新 Key：只切换输入可见性，绝不用已保存明文覆盖输入
+      keyRevealed = true;
+      applyRevealState();
+      return;
+    }
+    if (!plainKeyCache) {
+      keyRevealBtn.disabled = true;
+      try {
+        if (bridgeObj && typeof bridgeObj.getLlmApiKey === 'function') {
+          plainKeyCache = await bridgeObj.getLlmApiKey();
+        }
+      } catch (_) {
+        plainKeyCache = '';
+      }
+      if (destroyed) return;
+      keyRevealBtn.disabled = !configAvailable;
+    }
+    if (!plainKeyCache) {
+      setStatus(configStatus, msg('llm.key.revealFail', '无法读取明文 Key，请重新输入后保存'), 'error');
+      return;
+    }
+    keyRevealed = true;
+    storedDisplayValue = plainKeyCache;
+    keyInput.value = plainKeyCache;
+    applyRevealState();
   }
 
   /** 刷新 DeepSeek 来源徽标（AC4.2；按地址判断，与下拉选择解耦） */
@@ -979,21 +1082,24 @@ export function createLlmTab(container, deps) {
     setProviderMenuOpen(false);
   }
 
-  /** 刷新 Key 相关文案与清除按钮状态（只用掩码/布尔，绝不读明文） */
+  /** 刷新 Key 相关文案、输入框展示与清除按钮状态（只读掩码/布尔，明文仅来自显式眼睛点击） */
   function refreshKeyHint() {
     const masked = safeMaskedValue(lastConfig.apiKeyMasked);
     const configured = lastConfig.hasKey === true || masked.length > 0;
     if (configured) {
       keyHint.textContent = masked
-        ? tr('llm.key.savedMasked', '已保存：{mask}（仅掩码，不提供明文回读）', { mask: masked })
-        : tr('llm.key.saved', '已配置 API Key（仅显示掩码）');
+        ? tr('llm.key.savedMasked', '已保存：{mask}（点击眼睛可查看明文）', { mask: masked })
+        : tr('llm.key.saved', '已配置 API Key（点击眼睛可查看明文）');
       keyInput.placeholder = masked
-        ? tr('llm.key.placeholderSavedMasked', '已保存（{mask}）；留空则保持不变', { mask: masked })
+        ? tr('llm.key.placeholderSavedMasked', '已保存；留空则保持不变', { mask: masked })
         : tr('llm.key.placeholderSaved', '已配置；留空则保持不变');
     } else {
       keyHint.textContent = tr('llm.key.unset', TEXT_KEY_UNSET);
       keyInput.placeholder = tr('llm.key.placeholderInput', '输入 API Key（仅提交后端保存）');
     }
+    // 展示态同步：输入框为空或正在展示已保存 Key 时才重绘，避免覆盖用户正在输入的新 Key
+    const editing = keyInput.value !== '' && !isStoredDisplay();
+    if (!editing) syncStoredKeyDisplay();
     clearKeyBtn.disabled = !configured || !configAvailable || clearBusy;
   }
 
@@ -1089,7 +1195,7 @@ export function createLlmTab(container, deps) {
       return false;
     }
 
-    const keyText = keyInput.value;
+    const keyText = currentKeyText();
     const patch = buildPatch();
     if (Object.keys(patch).length === 0) {
       // 无实际变更（例如输入后又改回原值）→ 视为已保存
@@ -1107,8 +1213,11 @@ export function createLlmTab(container, deps) {
         return false;
       }
 
-      // 成功：立即清空明文输入；更新 lastConfig 基准；重设去重基线
+      // 成功：立即清空明文输入与明文缓存；更新 lastConfig 基准；重设去重基线
       keyInput.value = '';
+      storedDisplayValue = '';
+      plainKeyCache = '';
+      keyRevealed = false;
       lastConfig.baseUrl = baseUrl;
       lastConfig.model = model;
       if (keyText.length > 0) {
@@ -1306,10 +1415,11 @@ export function createLlmTab(container, deps) {
    */
   async function handleClearKey() {
     if (!configAvailable || clearBusy || destroyed) return;
-    if (keyInput.value.length > 0) {
-      // 用户正在输入新 Key：清除输入即可，不打扰后端
+    if (currentKeyText().length > 0) {
+      // 用户正在输入新 Key：清除输入即可，不打扰后端（展示态自动恢复掩码）
+      storedDisplayValue = '';
       keyInput.value = '';
-      applyRevealState();
+      syncStoredKeyDisplay();
       setStatus(configStatus, msg('llm.clearKey.inputCleared', TEXT_CLEAR_KEY_INPUT_CLEARED), 'info');
       return;
     }
@@ -1326,6 +1436,10 @@ export function createLlmTab(container, deps) {
       }
       lastConfig.hasKey = false;
       lastConfig.apiKeyMasked = '';
+      // 明文缓存随 Key 一起失效，避免眼睛仍能展示已删除的 Key
+      plainKeyCache = '';
+      storedDisplayValue = '';
+      keyRevealed = false;
       lastSavedSig = currentSig();
       setStatus(configStatus, msg('llm.clearKey.ok', TEXT_CLEAR_KEY_OK), 'ok');
       await loadConfig(false);
@@ -1706,8 +1820,7 @@ export function createLlmTab(container, deps) {
   });
 
   on(keyRevealBtn, 'click', () => {
-    keyRevealed = !keyRevealed;
-    applyRevealState();
+    handleToggleKeyReveal().catch(() => {});
   });
 
   on(clearKeyBtn, 'click', () => {
@@ -1751,9 +1864,25 @@ export function createLlmTab(container, deps) {
   on(modelInput, 'blur', () => scheduleSave('immediate'));
 
   // API Key：input 防抖 + change/blur 立即
-  on(keyInput, 'input', () => scheduleSave('debounce'));
+  // 展示态（掩码/明文）一旦被用户键入即失效，避免把展示值当成新 Key 提交
+  on(keyInput, 'input', () => {
+    storedDisplayValue = '';
+    applyRevealState();
+    scheduleSave('debounce');
+  });
   on(keyInput, 'change', () => scheduleSave('immediate'));
-  on(keyInput, 'blur', () => scheduleSave('immediate'));
+  on(keyInput, 'blur', () => {
+    // 清空输入后失焦：恢复固定掩码展示（未配置则保持空）
+    if (keyInput.value === '') syncStoredKeyDisplay();
+    scheduleSave('immediate');
+  });
+  // 聚焦掩码时全选，用户直接键入即覆盖（避免在掩码后面追加字符）
+  on(keyInput, 'focus', () => {
+    if (!isStoredDisplay()) return;
+    try {
+      if (typeof keyInput.select === 'function') keyInput.select();
+    } catch (_) { /* 忽略：不支持 select 的环境不影响功能 */ }
+  });
 
   /**
    * 语言变化：重绘静态绑定（data-i18n）、状态行、Key 提示与聊天镜像。
@@ -1856,8 +1985,11 @@ export function createLlmTab(container, deps) {
     }
     unsubscribeLanguage = null;
 
-    // 丢弃前端可能残留的明文输入、历史与状态引用
+    // 丢弃前端可能残留的明文输入、明文缓存、历史与状态引用
     keyInput.value = '';
+    storedDisplayValue = '';
+    plainKeyCache = '';
+    keyRevealed = false;
     chatMirror = [];
     lastModels = [];
     statusSpecs.clear();
