@@ -2,7 +2,8 @@
  * settings/main.js —— 独立设置窗口页面壳（C-SETTINGS-PAGE@1）
  *
  * 职责：
- *  1. 绑定表头四页签（通用 / 番茄钟 / 大模型 / 对话与记忆）切换，切换不重建窗口、不重置其它页签内容；
+ *  1. 绑定表头页签（通用 / 文字样式 / 番茄钟 / 大模型 / 对话与记忆 / 关于）切换，
+ *     切换不重建窗口、不重置其它页签内容；
  *  2. 「通用」页签内联构建：复用 ui/settingsPanel.js 及 ui/*Panel.js 区块，经
  *     remoteAdapters.js 把区块对 modelLoader / rain / effects / instances 的调用
  *     转译为 C-WINDOW-BUS@1 命令与 PetState 快照读取；
@@ -30,6 +31,10 @@ import {
   normalizeRain,
   normalizeEffects
 } from './remoteAdapters.js';
+import { installGlobalErrorLogger } from '../ui/errorLog.js';
+
+// 全局前端异常落盘（C-FRONTEND-LOG@1）：设置窗独立进程/页面，单独安装
+installGlobalErrorLogger(bridge, 'settings');
 
 /** 页签配置：动态页签声明模块路径与导出名（通用页签内联实现，无 module） */
 const TAB_CONFIG = {
@@ -40,7 +45,9 @@ const TAB_CONFIG = {
   llm: { label: '大模型', module: './llmTab.js', exportName: 'createLlmTab' },
   // 对话与记忆页：模块由 T8 交付；此处仅按 C-MEMORY-PAGE@1 契约挂载，
   // 模块缺失/加载失败时由 mountLazyTab 统一显示「暂不可用」降级。
-  memory: { label: '对话与记忆', module: './memoryTab.js', exportName: 'createMemoryTab' }
+  memory: { label: '对话与记忆', module: './memoryTab.js', exportName: 'createMemoryTab' },
+  // 关于页：应用版本 / 作者 GitHub / 检查更新 / 许可（懒加载 aboutTab.js）
+  about: { label: '关于', module: './aboutTab.js', exportName: 'createAboutTab' }
 };
 
 /* ============================================================
@@ -61,6 +68,7 @@ const SETTINGS_MESSAGES = {
     'settings.nav.pomodoro': '番茄钟',
     'settings.nav.llm': '大模型',
     'settings.nav.memory': '对话与记忆',
+    'settings.nav.about': '关于',
     'settings.theme.groupLabel': '主题切换',
     'settings.theme.dark': '暗色',
     'settings.theme.beige': '米色',
@@ -91,6 +99,7 @@ const SETTINGS_MESSAGES = {
     'settings.nav.pomodoro': 'Pomodoro',
     'settings.nav.llm': 'LLM',
     'settings.nav.memory': 'Chat & Memory',
+    'settings.nav.about': 'About',
     'settings.theme.groupLabel': 'Theme',
     'settings.theme.dark': 'Dark',
     'settings.theme.beige': 'Beige',
@@ -719,7 +728,6 @@ async function mountGeneralTab(section) {
     models: initialState.models,
     currentModelUrl: initialState.currentModelUrl,
     scalePercent: initialState.scalePercent,
-    alpha: initialState.alpha,
     penetrateSupported: initialState.penetrateSupported,
     instances: initialState.instances,
     instanceLimit: initialState.instanceLimit,
@@ -727,8 +735,12 @@ async function mountGeneralTab(section) {
     effects: adapters.effects,
 
     // —— 控件回调 → C-WINDOW-BUS@1 命令 ——
-    onSwitchModel(url) {
-      adapters.send('switch-model', { url: String(url) });
+    // instanceId：「显示模型」里选中的实例 id（第三参，可能为空）
+    // → 让主窗口只替换该实例的模型，避免固定改动第一个实例
+    onSwitchModel(url, _model, instanceId) {
+      const payload = { url: String(url) };
+      if (instanceId) payload.instanceId = String(instanceId);
+      adapters.send('switch-model', payload);
     },
     onImportModel() {
       adapters.send('import-model', {});
@@ -736,8 +748,17 @@ async function mountGeneralTab(section) {
     onDeleteModel(model) {
       adapters.send('delete-model', { model: model || {} });
     },
-    onRefreshModels() {
+    async onRefreshModels() {
+      const pickUrls = () => (adapters.getState().models || []).map((m) => (m && m.url) || '').join('\n');
+      const before = pickUrls();
       adapters.send('refresh-models', {});
+      // 总线是 fire-and-forget：轮询快照直到模型清单变化（最长 3s，内容未变也正常返回）
+      const deadline = Date.now() + 3000;
+      while (Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        if (pickUrls() !== before) break;
+      }
+      return true;
     },
     onQuit() {
       adapters.send('quit', {});
@@ -747,9 +768,6 @@ async function mountGeneralTab(section) {
     },
     onAlwaysOnTopChange(value) {
       adapters.send('set-always-on-top', { value: !!value });
-    },
-    onAlphaChange(alpha) {
-      adapters.send('set-alpha', { alpha: Number(alpha) });
     },
     onScaleChange() {
       /* 缩放命令已由 adapters.modelLoader.setScalePercent 下发，此处不重复 */
@@ -858,7 +876,6 @@ function applyStateToPanel(section, banner, panel, adapters, rawState) {
   safe(() => panel.setModels(state.models, state.currentModelUrl));
   safe(() => panel.setCurrentModel(state.currentModelUrl, state.currentModelName, state.currentKind));
   safe(() => panel.setScaleValue(state.scalePercent));
-  safe(() => panel.setAlphaValue(state.alpha));
   safe(() => panel.setAlwaysOnTopChecked(state.alwaysOnTop));
   safe(() => panel.setPenetrateChecked(state.interactiveAuto));
   safe(() => panel.setInstances(state.instances, state.activeInstanceId));

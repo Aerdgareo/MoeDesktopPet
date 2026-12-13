@@ -28,8 +28,8 @@ const TEXT = Object.freeze({
   pickUnset: '选择模型存放目录',
   pickSet: '更改模型存放目录',
   clear: '恢复默认',
-  hintUnset: '未设置：导入的模型将保存到程序目录 models/',
-  hintSet: '导入的模型将保存到该目录下的子文件夹',
+  hintUnset: '未设置：导入的模型将保存到程序目录 models/。注意：删除模型会彻底删除该目录下的本地文件（不可恢复）',
+  hintSet: '导入的模型将保存到该目录下的子文件夹。注意：删除模型会彻底删除该目录下的本地文件（不可恢复）',
   hintUnsupported: '当前外壳不支持设置模型存放目录'
 });
 

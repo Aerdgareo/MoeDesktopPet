@@ -9,7 +9,8 @@
  *  - 表情/动作组 API（供设置面板）：getExpressionNames / selectExpression / nextExpression /
  *    getExpressionIndex、getPoseNames / selectPose / nextPose / getPoseIndex。
  *    注意：pixi-live2d-display 无 Cubism "pose3 互斥组" 直接 API，故「姿势(动作)」按
- *    「动作组(motion groups, 如 Idle/Tap)」呈现。
+ *    「motionManager.definitions 展开后的每个动作条目」呈现（组名 · 文件基名），
+ *    一个组里有多少条 motion 就列出多少项（修复「模型动作识别不全」）。
  *  - 点击反应：reactTap()（可见表情（含扫描发现 exp3）→ Tap 动作组 → 非嘴部参数反应 → 缩放兜底）。
  *  - 目录资源补齐：加载前经 bridge.scanModelResources 发现「目录里存在但入口清单未声明」的
  *    *.motion3.json / *.exp3.json / *.pose3.json，注入 ModelSettings 后再创建模型（见 buildInjectedSettings）。
@@ -30,7 +31,8 @@ const DEFAULT_OPTIONS = {
 
   // —— 待机节奏（降速降频，解决「待机动画太快、太频繁」）——
   idleIntervalMs: 4000,   // 每次待机播放后，间隔多久再播下一次（限制在 3000~6000ms）
-  idleSpeed: 0.5,         // 目标播放速度；本工程 pld 构建无 motion speed API，仅记录，实际由间隔降频
+  idleSpeed: 0.5,         // 待机节奏记录值（实际播放速度由 motionSpeed 统一控制）
+  motionSpeed: 0.75,      // 动作播放速度倍率（0.25~2，默认 0.75 = 比原速慢 25%，解决「动作执行太快」）
 
   // —— 适配选项 ——
   anchor: { x: 0.5, y: 1.0 },        // 模型内部锚点：底部居中
@@ -87,8 +89,38 @@ const state = {
 /** 关闭 pld 内置自动待机时，给 motionManager.groups.idle 填的「不存在的组名」 */
 const IDLE_DISABLED_GROUP = '__idle_disabled__';
 
-/** 点击反应锁时长（ms）：反应进行中忽略新的点击，避免叠加/嘴部残留 */
-const REACTION_LOCK_MS = 1200;
+/**
+ * 动作优先级（与 pixi-live2d-display 的 MotionPriority 一致）。
+ * 用户显式选择的动作 / 点击反应使用 FORCE：pld 的 MotionState 规则里，
+ * NORMAL(2) 无法打断正在播放的 NORMAL(2)，表现为「上一个动作还没播完时，
+ * 再选别的动作没反应（被静默拒绝）」——这就是「有些动作识别不到」的根因之一。
+ */
+const MOTION_PRIORITY = { NONE: 0, IDLE: 1, NORMAL: 2, FORCE: 3 };
+
+/** 动作速度控制包裹标记 / 循环开关包裹标记（挂在 motionManager 上，幂等） */
+const MOTION_SPEED_KEY = '__petMotionSpeed';
+const MOTION_LOOP_PATCH_KEY = '__petLoopDisabled';
+
+/**
+ * 点击反应锁时长（ms）：反应进行中忽略新的点击，避免叠加/嘴部残留。
+ * 与表情停留时长保持一致，使连点时能较快切换到下一段反馈。
+ */
+const REACTION_LOCK_MS = 900;
+
+/**
+ * 点击反应表情的停留时长（ms）。
+ * Live2D 的 expression API 会「无限期」保持所设表情，若不主动复位，点击后会一直
+ * 卡在某个表情上（用户反馈「表情停留太久 / 可能不变」）。到期后自动复位为中性。
+ */
+const EXPRESSION_HOLD_MS = 900;
+
+/**
+ * 点击时「概率优先动作」的触发概率（0~1，可调）。
+ * 含义：每次点击命中角色时，以该概率优先播放一个可见动作组（motion groups，如 Tap/touch）；
+ * 命中并成功播放则本次点击只出动作、不再走表情；未命中（Math.random() >= 该值）则维持原有
+ * 「表情优先 → 动作 → 参数 → 缩放」的可见优先级。默认 0.35 ≈ 35%，给点击增加动作变化的惊喜感。
+ */
+const TAP_MOTION_CHANCE = 0.35;
 
 /** 取 PIXI.live2d 命名空间（可能为 null） */
 function getLive2dFactory() {
@@ -141,6 +173,13 @@ function init(app, options) {
 function configure(patch) {
   if (!patch) return getModelOptions();
   state.options = { ...state.options, ...patch };
+  // 动作速度可热调：已加载的实例立即套用（幂等，内部只更新倍率）
+  if (Object.prototype.hasOwnProperty.call(patch, 'motionSpeed')) {
+    const k = clampMotionSpeed(patch.motionSpeed);
+    for (const inst of state.instances.values()) {
+      if (inst && inst.model) installMotionSpeedControl(inst.model, k);
+    }
+  }
   return getModelOptions();
 }
 
@@ -262,6 +301,12 @@ function destroyInstanceModel(inst) {
   if (!inst) return;
   stopIdleScheduler(inst);
   inst.reactionUntil = 0;
+  // 作废并清理挂起的「点击反应表情自动复位」，避免销毁后仍操作旧模型
+  inst.expressionResetToken = (Number(inst.expressionResetToken) || 0) + 1;
+  if (inst.expressionResetTimer) {
+    try { clearTimeout(inst.expressionResetTimer); } catch (_) { /* 忽略 */ }
+    inst.expressionResetTimer = null;
+  }
   const model = inst.model;
   inst.model = null;
   if (model) destroyModelObject(model, state.app);
@@ -589,6 +634,10 @@ async function loadIntoInstance(inst, loadOptions, opts = {}) {
     // 未声明 Expressions 的 Cubism4 模型：由伴生 vtube.json 发现并挂载可用表情（声明/扫描优先，回退不阻断显示）
     await attachDiscoveredExpressions(model);
 
+    // ① 动作循环关闭 + 播放速度控制（解决「动作执行太快 / 一直重复停不下来」）
+    installMotionLoopPatch(model);
+    installMotionSpeedControl(model, state.options.motionSpeed);
+
     // ② 待机降频：关闭 pld 内置自动待机，改由本模块按间隔驱动（只驱动该实例）
     setupIdleScheduler(model, inst);
 
@@ -674,6 +723,8 @@ async function addInstance(spec, loadOptions) {
     poseIndex: -1,
     lastPlayedExpr: -1,
     reactionUntil: 0,
+    expressionResetTimer: null,   // 点击反应表情的自动复位定时器
+    expressionResetToken: 0,      // 复位令牌：新表情/新反应会递增以作废旧定时器
     idle: null,
     idleTick: null
   };
@@ -1082,7 +1133,8 @@ async function buildInjectedSettings(url, scan) {
     // 依入口后缀兜底构造（findRuntime 不可用时）
     if (/\.model3\.json(\?|#|$)/i.test(url) && typeof L.Cubism4ModelSettings === 'function') {
       settings = new L.Cubism4ModelSettings(json);
-    } else if (/\.model\.json(\?|#|$)/i.test(url) && typeof L.Cubism2ModelSettings === 'function') {
+    } else if ((/\.model\.json(\?|#|$)/i.test(url) || /(^|\/)model\.json(\?|#|$)/i.test(url))
+      && typeof L.Cubism2ModelSettings === 'function') {
       settings = new L.Cubism2ModelSettings(json);
     }
   }
@@ -1316,33 +1368,88 @@ function getDrawableCountOf(model) {
   return 0;
 }
 
-/** 计算模型「绘制内容」在内部模型局部坐标系的包围盒（所有 drawable 顶点并集） */
+/** 判断 drawable 当前是否可见（Cubism4 动态可见标志 / Cubism2 opacity）：不可见件不参与命中区 */
+function isDrawableVisible(im, index) {
+  const core = im && im.coreModel;
+  try {
+    if (core && typeof core.getDrawableDynamicFlagIsVisible === 'function') {
+      return core.getDrawableDynamicFlagIsVisible(index) === true;
+    }
+  } catch (_) { /* 忽略 */ }
+  try {
+    const drawables = im && im.drawables;
+    const d = Array.isArray(drawables) ? drawables[index] : null;
+    if (d) {
+      const op = Number(d.opacity);
+      if (isFinite(op) && op <= 0.01) return false;
+    }
+  } catch (_) { /* 忽略 */ }
+  return true;
+}
+
+/**
+ * 计算模型「绘制内容」在内部模型局部坐标系的**逐部件矩形**与并集包围盒。
+ *
+ * 为什么不只用一个并集大矩形：并集会把人物四周的透明留白也算成可点区，
+ * 旧版模型（无 HitAreas / 画布留白大）尤其明显——点击离人物很远仍命中并被缩放
+ * （用户反馈「人物判断范围太大，太远都能被缩放」）。因此额外返回逐 drawable 矩形，
+ * 命中判定改为「落在任一部件矩形内」，贴合轮廓且开销可控（TTL 缓存）。
+ *
+ * @param {object} model 模型实例
+ * @returns {{bounds:{x:number,y:number,width:number,height:number}, rects:Array<{x:number,y:number,width:number,height:number}>}|null}
+ */
 function computeLocalContentBounds(model) {
   const im = (model && model.internalModel) || {};
   if (typeof im.getDrawableBounds !== 'function') return null;
   const count = getDrawableCountOf(model);
   if (count <= 0) return null;
 
-  let minX = Infinity;
-  let minY = Infinity;
-  let maxX = -Infinity;
-  let maxY = -Infinity;
+  const rects = [];
   const out = { x: 0, y: 0, width: 0, height: 0 };
   for (let i = 0; i < count; i += 1) {
+    if (!isDrawableVisible(im, i)) continue;
     let b;
     try { b = im.getDrawableBounds(i, out); } catch (_) { continue; }
     if (!b) continue;
     if (!isFinite(b.x) || !isFinite(b.y) || !isFinite(b.width) || !isFinite(b.height)) continue;
-    if (b.width <= 0 && b.height <= 0) continue;
-    if (b.x < minX) minX = b.x;
-    if (b.y < minY) minY = b.y;
-    const rx = b.x + b.width;
-    const ry = b.y + b.height;
-    if (rx > maxX) maxX = rx;
-    if (ry > maxY) maxY = ry;
+    if (b.width <= 0 || b.height <= 0) continue;
+    rects.push({ x: b.x, y: b.y, width: b.width, height: b.height });
   }
-  if (!isFinite(minX) || !isFinite(minY) || !isFinite(maxX) || !isFinite(maxY)) return null;
-  return { x: minX, y: minY, width: maxX - minX, height: maxY - minY };
+  if (rects.length === 0) return null;
+
+  const unionOf = (list) => {
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    for (const r of list) {
+      if (r.x < minX) minX = r.x;
+      if (r.y < minY) minY = r.y;
+      const rx = r.x + r.width;
+      const ry = r.y + r.height;
+      if (rx > maxX) maxX = rx;
+      if (ry > maxY) maxY = ry;
+    }
+    return { minX, minY, maxX, maxY };
+  };
+
+  let u = unionOf(rects);
+  // 剔除「画布级背景件」：面积接近整体并集的部件通常是全屏 ArtMesh / 装饰底图，
+  // 会把可点区放大到整块画布；仅在存在多个部件时剔除，避免误删单一主体的模型。
+  if (rects.length > 2) {
+    const unionArea = Math.max(0, (u.maxX - u.minX) * (u.maxY - u.minY));
+    const kept = rects.filter((r) => unionArea <= 0 || r.width * r.height < unionArea * 0.8);
+    if (kept.length > 0 && kept.length < rects.length) {
+      rects.length = 0;
+      rects.push(...kept);
+      u = unionOf(rects);
+    }
+  }
+
+  return {
+    bounds: { x: u.minX, y: u.minY, width: u.maxX - u.minX, height: u.maxY - u.minY },
+    rects
+  };
 }
 
 /**
@@ -1382,11 +1489,12 @@ function getContentBounds(model, force) {
       const py = lt.b * lx + lt.d * ly + lt.ty;
       return { x: wt.a * px + wt.c * py + wt.tx, y: wt.b * px + wt.d * py + wt.ty };
     };
+    const box = local.bounds;
     const corners = [
-      toGlobal(local.x, local.y),
-      toGlobal(local.x + local.width, local.y),
-      toGlobal(local.x, local.y + local.height),
-      toGlobal(local.x + local.width, local.y + local.height)
+      toGlobal(box.x, box.y),
+      toGlobal(box.x + box.width, box.y),
+      toGlobal(box.x, box.y + box.height),
+      toGlobal(box.x + box.width, box.y + box.height)
     ];
     let gx1 = Infinity; let gy1 = Infinity; let gx2 = -Infinity; let gy2 = -Infinity;
     for (const c of corners) {
@@ -1395,7 +1503,25 @@ function getContentBounds(model, force) {
       if (c.x > gx2) gx2 = c.x;
       if (c.y > gy2) gy2 = c.y;
     }
-    entry = { local, global: { x: gx1, y: gy1, width: gx2 - gx1, height: gy2 - gy1 }, at: now };
+    // 逐部件矩形也映射到全局（命中判定用；上限 600 个，超出按步长抽样，避免大模型每 250ms 全量变换过重）
+    const rectsLocal = local.rects;
+    const step = rectsLocal.length > 600 ? Math.ceil(rectsLocal.length / 600) : 1;
+    const rects = [];
+    for (let i = 0; i < rectsLocal.length; i += step) {
+      const r = rectsLocal[i];
+      const c1 = toGlobal(r.x, r.y);
+      const c2 = toGlobal(r.x + r.width, r.y + r.height);
+      const rx = Math.min(c1.x, c2.x);
+      const ry = Math.min(c1.y, c2.y);
+      const rw = Math.abs(c2.x - c1.x);
+      const rh = Math.abs(c2.y - c1.y);
+      if (rw > 0 && rh > 0) rects.push({ x: rx, y: ry, width: rw, height: rh });
+    }
+    entry = {
+      local: box,
+      global: { x: gx1, y: gy1, width: gx2 - gx1, height: gy2 - gy1, rects },
+      at: now
+    };
     contentBoundsCache.set(m, entry);
   }
   return entry.global;
@@ -1404,9 +1530,10 @@ function getContentBounds(model, force) {
 // ---------------- 表情 / 动作组（"姿势"语义说明） ----------------
 //
 // 语义说明：pixi-live2d-display 并未暴露 Cubism 的 "pose3 互斥组" 直接 API，
-// 因此本模块把「姿势(动作)」按「动作组(motion groups)」呈现——即
-// model.internalModel.motionManager.definitions 的各组名（如 Idle / Tap / TapBody ...）。
-// selectPose/nextPose 播放对应组内的随机动作。若模型未定义动作组则列表为空、选择返回 false。
+// 因此本模块把「姿势(动作)」按「动作条目」呈现——即把
+// model.internalModel.motionManager.definitions 的每组展开为「组名 · 文件基名」逐条列出
+//（一个组里的多条 motion 不再只显示一条，修复「模型动作识别不全」）。
+// selectPose/nextPose 精确播放对应「组 + 索引」的动作；若模型未定义动作则列表为空、选择返回 false。
 
 function isThenable(v) {
   return v && typeof v.then === 'function';
@@ -1686,41 +1813,74 @@ function getMotionGroupNames(model) {
   return [];
 }
 
+/**
+ * 动作清单（扁平化）：把每个组里的**每一条** motion 单独成项。
+ *
+ * 背景：旧实现只把「动作组名」作为姿势列表（如 Idle / TapBody），
+ * 一个组里 10 条动作只显示 1 项 → 观感「模型动作识别不全」。
+ * 现在按 motionManager.definitions 展开：每组每个可播条目一项，标签为「组名 · 文件名」。
+ *  - 跳过 File 为空的坏条目、已判定加载失败（null）的条目；
+ *  - 按文件路径去重（同一文件既在声明组、又被目录补全成独立组时只保留第一次出现）。
+ *
+ * @param {object|null} model
+ * @returns {Array<{group:string,index:number,label:string,file:string}>}
+ */
+function getMotionEntries(model) {
+  const mm = model && model.internalModel && model.internalModel.motionManager;
+  const defs = mm && mm.definitions;
+  if (!defs) return [];
+  const groups = (defs instanceof Map) ? Array.from(defs.keys()) : Object.keys(defs);
+  const loadedGroups = mm.motionGroups || {};
+  const out = [];
+  const seen = new Set();
+  for (const group of groups) {
+    const arr = defs instanceof Map ? defs.get(group) : defs[group];
+    if (!Array.isArray(arr)) continue;
+    const loaded = Array.isArray(loadedGroups[group]) ? loadedGroups[group] : null;
+    arr.forEach((d, index) => {
+      const file = String((d && (d.File || d.file)) || '').trim();
+      if (!file) return;
+      if (loaded && loaded[index] === null) return; // 已知加载失败
+      const key = file.replace(/\\/g, '/').toLowerCase();
+      if (seen.has(key)) return;
+      seen.add(key);
+      out.push({ group, index, file, label: poseLabel(group, file) });
+    });
+  }
+  return out;
+}
+
+/** 动作条目显示名：`组名 · 文件基名`（组名与文件基名相同则只显示一次） */
+function poseLabel(group, file) {
+  const base = String(file).split(/[\\/]/).pop().replace(/\.motion3?\.json$/i, '');
+  const g = String(group || '').trim();
+  if (!g) return base;
+  return (base.toLowerCase() === g.toLowerCase()) ? base : `${g} · ${base}`;
+}
+
 /** 以「动作组」呈现的姿势名列表（活动实例）；无则 [] */
 function getPoseNames() {
-  return getMotionGroupNames(getActiveModel());
+  return getMotionEntries(getActiveModel()).map((e) => e.label);
 }
 
 /**
- * 为指定实例播放第 index 个动作组（0 基）。
+ * 为指定实例播放第 index 个动作条目（0 基，索引对应 getMotionEntries 的展开顺序）。
  * @param {ModelInstance|null} inst
  * @param {number} index
- * @returns {boolean} 越界 / 无动作组 / 播放失败 → false
+ * @returns {boolean} 越界 / 无动作 / 播放失败 → false
  */
 function selectPoseFor(inst, index) {
   const model = inst && inst.model;
   if (!model) return false;
   const i = Number(index);
   if (!Number.isInteger(i) || i < 0) return false;
-  const names = getMotionGroupNames(model);
-  if (i >= names.length) return false;
-  const group = names[i];
-  try {
-    const manager = model.internalModel && model.internalModel.motionManager;
-    let ok;
-    if (manager && typeof manager.startRandomMotion === 'function') {
-      // MotionPriority.NORMAL = 2；同步返回是否成功启动
-      ok = manager.startRandomMotion(group, 2);
-    } else if (typeof model.motion === 'function') {
-      const r = model.motion(group);
-      ok = isThenable(r) ? true : r;
-    }
-    if (ok) inst.poseIndex = i;
-    return !!ok;
-  } catch (err) {
-    console.warn('[modelLoader] 播放动作组失败:', err);
-    return false;
-  }
+  const entries = getMotionEntries(model);
+  if (i >= entries.length) return false;
+  const entry = entries[i];
+  // 用户在设置面板显式选择 → FORCE（正在播放的动作也允许被打断/切换），并精确播放该组该索引
+  const ok = playMotionAt(model, entry.group, entry.index, MOTION_PRIORITY.FORCE);
+  if (ok) inst.poseIndex = i;
+  return ok;
 }
 
 /**
@@ -1731,26 +1891,26 @@ function selectPose(index) {
   return selectPoseFor(getActiveInstance(), index);
 }
 
-/** 活动实例轮换到下一个动作组（循环）；无动作组 → false */
+/** 活动实例轮换到下一个动作条目（循环）；无动作 → false */
 function nextPose() {
   const inst = getActiveInstance();
-  const names = getMotionGroupNames(inst && inst.model);
-  if (!names.length) return false; // 空数组 → 安全 no-op
+  const entries = getMotionEntries(inst && inst.model);
+  if (!entries.length) return false; // 空数组 → 安全 no-op
   // 规范当前索引：非整数 / 越界（含初始 -1「未选」）一律视作 -1，
-  // 使首次 next 从 -1 前进到 0 并播放对应动作组。
+  // 使首次 next 从 -1 前进到 0 并播放对应动作条目。
   const cur = (inst && Number.isInteger(inst.poseIndex) &&
-    inst.poseIndex >= 0 && inst.poseIndex < names.length) ? inst.poseIndex : -1;
-  const next = (cur + 1) % names.length; // -1 → 0；其余 (index+1)%len
+    inst.poseIndex >= 0 && inst.poseIndex < entries.length) ? inst.poseIndex : -1;
+  const next = (cur + 1) % entries.length; // -1 → 0；其余 (index+1)%len
   return selectPoseFor(inst, next);
 }
 
-/** 活动实例当前动作组索引（无则 -1） */
+/** 活动实例当前动作条目索引（无则 -1） */
 function getPoseIndex() {
   const inst = getActiveInstance();
   if (!inst || !inst.model) return -1;
-  const names = getMotionGroupNames(inst.model);
-  if (!names.length) return -1;
-  return (inst.poseIndex >= 0 && inst.poseIndex < names.length) ? inst.poseIndex : -1;
+  const entries = getMotionEntries(inst.model);
+  if (!entries.length) return -1;
+  return (inst.poseIndex >= 0 && inst.poseIndex < entries.length) ? inst.poseIndex : -1;
 }
 
 // ---------------- ② 待机降频（解决「待机动画太快、太频繁」） ----------------
@@ -1763,7 +1923,7 @@ function getPoseIndex() {
 //  1) 把 motionManager.groups.idle 指到一个不存在的组名，关闭 pld 内置自动待机；
 //  2) 由本模块在 app.ticker 上按 idleIntervalMs（3~6s）驱动「播一次 → 等待 → 再播」；
 //  3) 交互动作（NORMAL=2）进行中或点击反应锁定期内一律让位，不抢占；
-//  4) 本工程 pld 构建无 motion speed API，idleSpeed 仅记录（实际降频由间隔控制）。
+//  4) 动作播放速度由 motionSpeed 统一控制（见 installMotionSpeedControl）；idleSpeed 仅记录。
 
 /** idle 间隔限制在 3000~6000ms（缺省 4000ms） */
 function clampIdleInterval(ms) {
@@ -1789,6 +1949,195 @@ function groupHasPlayableMotion(model, group) {
   } catch (_) {
     return false;
   }
+}
+
+/** 动作速度倍率限制在 0.25~2（缺省 0.75） */
+function clampMotionSpeed(s) {
+  const n = Number(s);
+  if (!isFinite(n) || n <= 0) return 0.75;
+  return Math.min(2, Math.max(0.25, n));
+}
+
+/** 取动作对象上的循环开关（Cubism4: setIsLoop；Cubism2/Live2DMotion: setLoop） */
+function disableMotionLoop(motion) {
+  if (!motion) return;
+  try {
+    if (typeof motion.setIsLoop === 'function') motion.setIsLoop(false);
+    else if (typeof motion.setLoop === 'function') motion.setLoop(false);
+  } catch (_) { /* 忽略：不支持设置循环的实现保持原样 */ }
+}
+
+/**
+ * 关闭「动作循环播放」。
+ *
+ * 背景：部分模型（尤其 Cubism2 导入模型）的 motion 元数据带 `Loop: true`，
+ * 一旦播放就永远结束不了——MotionState 一直停在 NORMAL，后续选动作被拒绝，
+ * 人物也会一直重复同一段动作（观感「动作执行太快 / 停不下来」）。
+ * 做法：包裹 motionManager._loadMotion，在动作加载完成后把循环开关关掉；
+ * 并对已经预加载的动作（idle 组）补一次。幂等。
+ *
+ * @param {object} model Live2DModel
+ * @returns {boolean} 是否已安装
+ */
+function installMotionLoopPatch(model) {
+  const mm = model && model.internalModel && model.internalModel.motionManager;
+  if (!mm) return false;
+  if (mm[MOTION_LOOP_PATCH_KEY]) return true;
+  const orig = mm._loadMotion;
+  if (typeof orig !== 'function') return false;
+  mm._loadMotion = async function loadMotionWithoutLoop(group, index) {
+    const motion = await orig.call(this, group, index);
+    disableMotionLoop(motion);
+    return motion;
+  };
+  mm[MOTION_LOOP_PATCH_KEY] = true;
+  try {
+    const groups = mm.motionGroups || {};
+    for (const g of Object.keys(groups)) {
+      if (Array.isArray(groups[g])) groups[g].forEach(disableMotionLoop);
+    }
+  } catch (_) { /* 忽略 */ }
+  return true;
+}
+
+/**
+ * 安装「动作播放速度」控制（解决「动作执行太快」）。
+ *
+ * 原理：pld 未暴露 speed API，但 Cubism4 的动作进度完全由
+ * `motionManager.update(coreModel, seconds)` 传入的秒数驱动（内部按
+ * `userTimeSeconds - 开始时间` 计算曲线位置）。故包裹该方法，把真实时间
+ * 映射成「变慢的虚拟时间」：速度 0.75 = 每真实 1s 只推进 0.75s 动作。
+ * 动作开始时间也在首次 update 时按虚拟时间记录，二者一致，不会出现跳帧。
+ * Cubism2 的 updateParameters 不读时间参数，包裹对其无副作用（速度保持原样）。
+ *
+ * @param {object} model Live2DModel
+ * @param {number} [speed] 速度倍率（0.25~2；1 = 原速）
+ * @returns {boolean} 是否已安装
+ */
+function installMotionSpeedControl(model, speed) {
+  const mm = model && model.internalModel && model.internalModel.motionManager;
+  if (!mm || typeof mm.update !== 'function') return false;
+  const k = clampMotionSpeed(speed);
+  const existing = mm[MOTION_SPEED_KEY];
+  if (existing) { existing.speed = k; return true; }
+
+  const ctrl = { speed: k, lastReal: null, virtual: null };
+  const orig = mm.update.bind(mm);
+  mm.update = function updateWithMotionSpeed(coreModel, now) {
+    const n = Number(now);
+    if (ctrl.speed === 1 || !isFinite(n)) return orig(coreModel, now);
+    if (ctrl.lastReal == null) {
+      ctrl.lastReal = n;
+      ctrl.virtual = n;
+    } else {
+      const dt = Math.max(0, n - ctrl.lastReal);
+      ctrl.lastReal = n;
+      ctrl.virtual += dt * ctrl.speed;
+    }
+    return orig(coreModel, ctrl.virtual);
+  };
+  mm[MOTION_SPEED_KEY] = ctrl;
+  return true;
+}
+
+/**
+ * 在某个动作组里挑一个「可播」的动作索引。
+ *  - 跳过 File/file 为空的坏条目（lafei_4 的 Idle 等）；
+ *  - 跳过已判定加载失败（motionGroups[group][i] === null）的条目；
+ *  - 优先挑当前未在播放的索引，避免 MotionState 以「已在播放」为由拒绝。
+ *
+ * @param {object} model Live2DModel
+ * @param {string} group 动作组名
+ * @returns {number} 可播索引；-1 = 无可播动作
+ */
+function pickPlayableMotionIndex(model, group) {
+  const mm = model && model.internalModel && model.internalModel.motionManager;
+  const defs = mm && mm.definitions && mm.definitions[group];
+  if (!Array.isArray(defs) || !defs.length) return -1;
+  const loaded = (mm.motionGroups && mm.motionGroups[group]) || null;
+  const playable = [];
+  defs.forEach((d, i) => {
+    if (!d || String(d.File || d.file || '').trim() === '') return;
+    if (loaded && loaded[i] === null) return;
+    playable.push(i);
+  });
+  if (!playable.length) return -1;
+  const st = mm.state;
+  const free = playable.filter((i) => !(st && typeof st.isActive === 'function' && st.isActive(group, i)));
+  const pool = free.length ? free : playable;
+  return pool[Math.floor(Math.random() * pool.length)];
+}
+
+/**
+ * 播放指定动作组的「一个可播动作」。
+ *
+ * 与 pld 的 startRandomMotion 的差别：
+ *  1) 只挑可播索引（避免随机到 File:"" 的坏条目而静默失败）；
+ *  2) 用户显式动作 / 点击反应用 FORCE 优先级，正在播放的 NORMAL 动作也能被打断
+ *     （修复「有些动作识别不到」——旧实现用 NORMAL，遇到正在播放的同级动作会被拒绝）；
+ *  3) 同一「组+索引」正在播放时先停掉当前动作，保证「再选一次仍有响应」。
+ *
+ * @param {object} model Live2DModel
+ * @param {string} group 动作组名
+ * @param {number} [priority] 优先级（默认 NORMAL）
+ * @returns {boolean} 是否已下发（异步真实结果由内部日志兜底）
+ */
+function playMotionAt(model, group, index, priority = MOTION_PRIORITY.NORMAL) {
+  if (!model || !group) return false;
+  const i = Number(index);
+  if (!Number.isInteger(i) || i < 0) return false;
+  const mm = model.internalModel && model.internalModel.motionManager;
+  try {
+    if (mm && typeof mm.startMotion === 'function') {
+      const st = mm.state;
+      // 同一「组+索引」正在播放 → MotionState 会以「已在播放」拒绝，先停掉再重播
+      if (st && st.currentGroup === group && st.currentIndex === i) {
+        try { mm.stopAllMotions(); } catch (_) { /* 忽略 */ }
+      }
+      const res = mm.startMotion(group, i, priority);
+      if (isThenable(res)) {
+        res.then((ok) => {
+          if (ok === false) {
+            console.warn(`[modelLoader] 动作未启动：${group}[${i}]（可能仍在播放或资源加载失败）`);
+          }
+        }).catch(() => { /* 静默 */ });
+        return true; // 已下发
+      }
+      return res !== false;
+    }
+    if (typeof model.motion === 'function') {
+      const r = model.motion(group, i, priority);
+      if (isThenable(r)) {
+        if (typeof r.catch === 'function') r.catch(() => { /* 静默 */ });
+        return true;
+      }
+      return !!r;
+    }
+  } catch (err) {
+    console.warn('[modelLoader] 播放动作失败:', group, err);
+  }
+  return false;
+}
+
+/**
+ * 播放指定动作组的「一个可播动作」（组内随机）。
+ *
+ * 与 pld 的 startRandomMotion 的差别：
+ *  1) 只挑可播索引（避免随机到 File:"" 的坏条目而静默失败）；
+ *  2) 用户显式动作 / 点击反应用 FORCE 优先级，正在播放的 NORMAL 动作也能被打断
+ *     （修复「有些动作识别不到」——旧实现用 NORMAL，遇到正在播放的同级动作会被拒绝）；
+ *  3) 同一「组+索引」正在播放时先停掉当前动作，保证「再选一次仍有响应」。
+ *
+ * @param {object} model Live2DModel
+ * @param {string} group 动作组名
+ * @param {number} [priority] 优先级（默认 NORMAL）
+ * @returns {boolean} 是否已下发（异步真实结果由内部日志兜底）
+ */
+function playGroupMotion(model, group, priority = MOTION_PRIORITY.NORMAL) {
+  if (!model || !group) return false;
+  const index = pickPlayableMotionIndex(model, group);
+  if (index < 0) return false;
+  return playMotionAt(model, group, index, priority);
 }
 
 /** 选取可用的 idle 动作组名：优先名字含 idle 且含有效动作文件的组；无则 null */
@@ -1856,18 +2205,16 @@ function setupIdleScheduler(model, instance) {
     if (lastAt == null) { lastAt = now; return; }
     if (now - lastAt < interval) return;
     lastAt = now;
-    try {
-      const started = mm.startRandomMotion(idleGroup, 1); // MotionPriority.IDLE = 1（不会抢占 NORMAL）
-      if (isThenable(started) && typeof started.catch === 'function') started.catch(() => { /* 静默 */ });
-      if (inst.idle) inst.idle.playCount += 1;
-    } catch (_) { /* 忽略 */ }
+    // 只挑可播索引，避免随机到坏条目；IDLE 优先级不会抢占交互动作
+    const started = playGroupMotion(model, idleGroup, MOTION_PRIORITY.IDLE);
+    if (started && inst.idle) inst.idle.playCount += 1;
   };
   ticker.add(step);
   inst.idleTick = step;
 
   console.info(
-    `[modelLoader] 待机降频：实例 ${inst.id}，组=${idleGroup}，间隔=${interval}ms，目标速度=${speed}` +
-    '（本构建无 motion speed API，速度仅记录；实际由「播一次→等待间隔→再播」控制频率）'
+    `[modelLoader] 待机降频：实例 ${inst.id}，组=${idleGroup}，间隔=${interval}ms，记录速度=${speed}` +
+    `（实际播放速度=motionSpeed ${state.options.motionSpeed}；频率由「播一次→等待间隔→再播」控制）`
   );
 }
 
@@ -2045,10 +2392,13 @@ function findMotionGroupName(model, candidates) {
     const hit = normalized.find((x) => x.key.includes(key));
     if (hit) return hit.group;
   }
-  // 语义兜底：非 idle 的交互类动作组（TapBody / touch_head / flick_head …）
-  const semantic = /tap|touch|body|head|flick|shake|pinch|special|click|flick/;
-  const hit = normalized.find((x) => x.key !== 'idle' && semantic.test(x.key));
-  return hit ? hit.group : null;
+  // 语义兜底：非 idle 且确有可播动作文件的交互类动作组（TapBody / touch_head / flick_head …）
+  const semantic = /tap|touch|body|head|flick|shake|pinch|special|click/;
+  const playable = normalized.filter((x) => x.key !== 'idle' && groupHasPlayableMotion(model, x.group));
+  const semanticHit = playable.find((x) => semantic.test(x.key));
+  if (semanticHit) return semanticHit.group;
+  // 组名完全不含交互语义（m01 / 打招呼 / welcome…）：只要可播就认，避免「有些动作识别不到」
+  return playable.length ? playable[0].group : null;
 }
 
 /**
@@ -2061,22 +2411,8 @@ async function playVisibleMotion(model) {
     : ['Tap', 'tap_body', 'tap_head', 'flick_head', 'shake', 'TapBody'];
   const group = findMotionGroupName(model, candidates);
   if (!group) return false;
-  try {
-    const manager = model.internalModel && model.internalModel.motionManager;
-    let started;
-    if (manager && typeof manager.startRandomMotion === 'function') {
-      // MotionPriority.NORMAL = 2；返回是否成功启动
-      started = manager.startRandomMotion(group, 2);
-    } else if (typeof model.motion === 'function') {
-      started = model.motion(group);
-    } else {
-      return false;
-    }
-    if (isThenable(started)) started = await started;
-    return !!started;
-  } catch (_) {
-    return false;
-  }
+  // 点击反应：FORCE 优先级，保证「正在进行任何动作时，点一下也能切到点击动作」
+  return playGroupMotion(model, group, MOTION_PRIORITY.FORCE);
 }
 
 /**
@@ -2130,11 +2466,70 @@ function playVisibleExpression(model, instance) {
     if (inst) {
       inst.exprIndex = idx;
       inst.lastPlayedExpr = idx;
+      // 点击反应表情到期自动复位，避免一直停在某个表情上
+      scheduleExpressionAutoReset(model, inst, idx);
     }
     return true;
   } catch (_) {
     return false;
   }
+}
+
+/**
+ * 把模型表情复位到中性（默认）。
+ * 优先调用表达式管理器的 resetExpression（Cubism2/4 均提供，回到模型默认表情）；
+ * 管理器不可用时退回第 0 个表情（多数模型的中性/默认位）。
+ * @param {object} model
+ * @returns {boolean}
+ */
+function resetExpressionToNeutral(model) {
+  if (!model) return false;
+  const im = model.internalModel;
+  const em = im && im.expressionManager;
+  if (em && typeof em.resetExpression === 'function') {
+    try { em.resetExpression(); return true; } catch (_) { /* 继续回退 */ }
+  }
+  try {
+    if (typeof model.expression === 'function') { model.expression(0); return true; }
+  } catch (_) { /* 忽略 */ }
+  return false;
+}
+
+/**
+ * 安排「点击反应表情」到期自动复位。
+ *
+ * 背景：pixi-live2d-display 的 expression 是无限期保持的，点击触发的随机表情若不主动
+ * 清除，会长时间停在脸上（用户反馈「停留太久 / 可能不变」）。此处在 EXPRESSION_HOLD_MS
+ * 到期后把表情复位为中性，确保点击反馈结束后自然恢复，且不会卡住。
+ *
+ * 作用范围仅限「点击反应」路径（playVisibleExpression）；用户在设置面板主动选择的表情
+ * 走 selectExpression，不经过本函数，因此不会被自动清掉。
+ *
+ * 并发安全：每次调用递增 token；旧定时器触发时 token 不匹配则直接丢弃，避免误清
+ * 后续新表情；模型被卸载/切换（inst.model !== model）时同样不操作。
+ *
+ * @param {object} model 目标模型
+ * @param {object|null} instance 目标实例
+ * @param {number} idx 本次播放的表情索引（用于判断复位时是否仍为该表情）
+ */
+function scheduleExpressionAutoReset(model, instance, idx) {
+  const inst = instance;
+  if (!inst || !model) return;
+  const token = (Number(inst.expressionResetToken) || 0) + 1;
+  inst.expressionResetToken = token;
+  if (inst.expressionResetTimer) {
+    try { clearTimeout(inst.expressionResetTimer); } catch (_) { /* 忽略 */ }
+  }
+  inst.expressionResetTimer = setTimeout(() => {
+    if (inst.expressionResetToken !== token) return;            // 已被新表情/新反应取代
+    if (!inst.model || inst.model !== model) {                  // 模型已卸载/切换
+      inst.expressionResetTimer = null;
+      return;
+    }
+    try { resetExpressionToNeutral(model); } catch (_) { /* 忽略 */ }
+    if (inst.exprIndex === idx) inst.exprIndex = -1;            // 乐观标记回未选
+    inst.expressionResetTimer = null;
+  }, EXPRESSION_HOLD_MS);
 }
 
 /**
@@ -2274,6 +2669,13 @@ async function reactTap(instanceId) {
   const now = perfNow();
   if (now < inst.reactionUntil) return true;
   inst.reactionUntil = now + REACTION_LOCK_MS;
+
+  // 0) 概率优先动作：以 TAP_MOTION_CHANCE 概率优先播放一个可见动作组。
+  //    命中且播放成功 → 本次点击只出动作并直接返回，不再走表情，
+  //    使点击反馈在「表情」与「动作」之间随机变化；未命中则维持原有可见优先级。
+  if (Math.random() < TAP_MOTION_CHANCE) {
+    try { if (await playVisibleMotion(model)) return true; } catch (_) { /* 忽略 */ }
+  }
 
   // 1) 可见表情（含扫描发现的 exp3）
   try { if (playVisibleExpression(model, inst)) return true; } catch (_) { /* 忽略 */ }

@@ -73,7 +73,7 @@
  *         chatPrefs 继续表示 get/setChatPrefs 可用。日志不打印正文 / systemPrompt / Key。
  *
  * C-BRIDGE@3（plan §2.2，**仅新增 / 仅扩展**，不改变既有方法与返回语义）：
- *   - ChatPrefs 扩为 7 字段（新增 bubbleStrokeWidth，默认 0.4；与后端同式钳制 0..4 且 ≤字号/8）；
+ *   - ChatPrefs 扩为 7 字段（新增 bubbleStrokeWidth，默认 0.4；与后端同式钳制 0..2 且 ≤字号/8）；
  *   - UiPrefs 扩为 3 字段（新增 chatOpenOnDoubleClick，默认 true）；
  *   - 记忆：getMemoryState / setMemorySettings / appendMemoryItems / deleteMemoryItem /
  *           clearMemoryHistory / setMemorySummary / clearAllMemory；
@@ -270,6 +270,12 @@ function deriveCapabilities() {
         && typeof api.pomodoroStart === 'function',
       llm: typeof api.getLlmConfig === 'function'
         && typeof api.llmChat === 'function',
+      // C-LLM-STREAM@1：流式推送需要「发起 + 订阅分片」两个方法齐全
+      streamChat: typeof api.llmChatStream === 'function'
+        && typeof api.onChatStream === 'function',
+      // C-AUTOSTART@1：读写开机自启
+      autostart: typeof api.getAutostart === 'function'
+        && typeof api.setAutostart === 'function',
       // C-BRIDGE-CHAT@1：按 preload 真实暴露的方法派生（缺失即让 UI 置灰）
       chatWindow: typeof api.openChatInputWindow === 'function'
         && typeof api.closeChatInputWindow === 'function',
@@ -331,6 +337,10 @@ function deriveCapabilities() {
       windowBus: hasInvoke,
       pomodoro: hasInvoke,
       llm: hasInvoke,
+      // C-LLM-STREAM@1：llm_chat_stream 命令 + event.listen（分片经事件推送）
+      streamChat: hasInvoke && typeof (tauri.event || tauri.events || {}).listen === 'function',
+      // C-AUTOSTART@1：get_autostart / set_autostart 命令已由 lib.rs 注册
+      autostart: hasInvoke,
       // C-BRIDGE-CHAT@1：命令名固定，Tauri 侧有 invoke 即视为可用
       chatWindow: hasInvoke,
       chatPrefs: hasInvoke,
@@ -365,6 +375,9 @@ function deriveCapabilities() {
     windowBus: false,
     pomodoro: false,
     llm: false,
+    // C-LLM-STREAM@1 / C-AUTOSTART@1：浏览器直开无外壳能力
+    streamChat: false,
+    autostart: false,
     // C-BRIDGE-CHAT@1：浏览器直开无外壳能力
     chatWindow: false,
     chatPrefs: false,
@@ -1352,6 +1365,30 @@ async function getLlmConfig() {
 }
 
 /**
+ * 显式读取明文 API Key（**仅供设置页「小眼睛」回显**；其它场景一律用 getLlmConfig 掩码）。
+ *
+ * 与 `getLlmConfig` 的「永不回读明文」不同：本方法只在用户主动点击眼睛时调用，
+ * 日志不打印返回值，也不得持久化到任何存储。
+ * @returns {Promise<string>} 明文 key；不支持 / 失败 → ''
+ */
+async function getLlmApiKey() {
+  try {
+    if (runtime === 'tauri') {
+      const value = await tauriInvokeSilent('get_llm_api_key');
+      return typeof value === 'string' ? value : '';
+    }
+    if (runtime === 'electron') {
+      const value = await callElectronApi('getLlmApiKey');
+      if (value === ELECTRON_CALL_FAILED) return '';
+      return typeof value === 'string' ? value : '';
+    }
+  } catch (_) {
+    // 静默：不能把任何异常细节（可能含密钥派生信息）带进日志
+  }
+  return '';
+}
+
+/**
  * 局部更新 LLM 配置并持久化（C-LLM@1）。
  * 语义：apiKey 省略 = 保持原值；apiKey === '' = 清除；非空 = 更新。
  * 安全：不打印 patch（可能含 key）；baseUrl 非空时须为 http(s)://（后端仍会复校）。
@@ -1412,6 +1449,171 @@ async function llmChat(messages) {
     ok: false,
     error: typeof result.error === 'string' && result.error ? result.error : '聊天请求失败'
   };
+}
+
+/* ==========================================================================
+ * C-LLM-STREAM@1 / C-BUBBLE-ZORDER@1 / C-AUTOSTART@1 / C-FRONTEND-LOG@1
+ *
+ * 2.0.7 新增，均为「只增不改」：
+ *   1. 流式聊天：分片由外壳事件推送（Tauri `pet-chat-stream` / Electron 同名 IPC），
+ *      前端边收边渲染；外壳不支持流式时自动退回一次性 `llmChat`（无分片）；
+ *   2. 气泡层级：气泡显示前把桌宠主窗口重新提到置顶层，避免被聊天输入条窗口遮住；
+ *   3. 开机自启：读写 HKCU\...\Run（两壳同名值），失败只返回 false，不抛到 UI；
+ *   4. 前端异常：只上报 message/stack/source，由外壳落盘，绝不影响界面。
+ * ========================================================================== */
+
+/** 流式聊天分片事件名（与 Tauri llm.rs / Electron main.js 一致） */
+const CHAT_STREAM_EVENT = 'pet-chat-stream';
+/** 流式聊天整体超时（毫秒）：后端 180s，前端多留 10s 余量 */
+const CHAT_STREAM_TIMEOUT_MS = 190000;
+
+/**
+ * 归一流式聊天消息（与 `llmChat` 同口径）。
+ * @param {*} messages
+ * @returns {Array<{role:'system'|'user'|'assistant',content:string}>}
+ */
+function normalizeStreamMessages(messages) {
+  if (!Array.isArray(messages)) return [];
+  return messages
+    .filter((m) => m && typeof m === 'object' && typeof m.content === 'string')
+    .map((m) => ({
+      role: m.role === 'system' || m.role === 'assistant' ? m.role : 'user',
+      content: m.content
+    }));
+}
+
+/**
+ * 流式发起 OpenAI 兼容对话：分片经 `onDelta` 回调，最终返回 `{ok, content|error}`。
+ *
+ * 外壳不支持流式（浏览器 / 旧外壳）时退回一次性 `llmChat`（仍然只回调一次 `onDelta`）。
+ * 日志不打印 messages / 正文；错误文本经脱敏。
+ *
+ * @param {Array<{role:'system'|'user'|'assistant',content:string}>} messages
+ * @param {{onDelta?: (delta:string)=>void}} [options]
+ * @returns {Promise<{ok:true,content:string}|{ok:false,error:string}>}
+ */
+async function llmChatStream(messages, options) {
+  const opts = options && typeof options === 'object' ? options : {};
+  const onDelta = typeof opts.onDelta === 'function' ? opts.onDelta : null;
+  const safeMessages = normalizeStreamMessages(messages);
+  if (safeMessages.length === 0) return { ok: false, error: '消息格式无效' };
+
+  if (!capabilities.streamChat) {
+    const fallback = await llmChat(safeMessages);
+    if (fallback && fallback.ok === true && onDelta) {
+      try { onDelta(fallback.content); } catch (_) { /* 单次回调异常不影响结果 */ }
+    }
+    return fallback;
+  }
+
+  const requestId = createChatRequestId();
+  return await new Promise((resolve) => {
+    let settled = false;
+    let unlisten = () => {};
+
+    function finish(result) {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try { unlisten(); } catch (_) { /* 取消订阅异常忽略 */ }
+      resolve(result);
+    }
+
+    const timer = setTimeout(
+      () => finish({ ok: false, error: '请求超时，请稍后重试' }),
+      CHAT_STREAM_TIMEOUT_MS
+    );
+
+    const handler = (payload) => {
+      if (!payload || typeof payload !== 'object') return;
+      if (typeof payload.requestId === 'string' && payload.requestId && payload.requestId !== requestId) {
+        return;
+      }
+      if (payload.done === true) {
+        if (payload.ok === true && typeof payload.content === 'string' && payload.content.trim()) {
+          finish({ ok: true, content: payload.content });
+        } else {
+          finish({ ok: false, error: sanitizeBridgeError(payload.error) || '聊天请求失败' });
+        }
+        return;
+      }
+      if (typeof payload.delta === 'string' && payload.delta && onDelta) {
+        try { onDelta(payload.delta); } catch (_) { /* 渲染异常不中断流 */ }
+      }
+    };
+
+    if (runtime === 'electron') {
+      unlisten = subscribeElectronEvent('onChatStream', handler);
+      callElectronApi('llmChatStream', safeMessages, requestId);
+    } else {
+      unlisten = listenTauriEvent(CHAT_STREAM_EVENT, handler);
+      tauriInvoke('llm_chat_stream', { messages: safeMessages, requestId });
+    }
+  });
+}
+
+/**
+ * 把桌宠主窗口重新提到置顶层（`C-BUBBLE-ZORDER@1`）。
+ *
+ * 用于气泡显示前调用：聊天输入条是独立置顶窗口，气泡（主窗 DOM）需要重新断言
+ * 置顶才能盖在输入条之上。外壳不支持时静默。
+ * @returns {Promise<void>}
+ */
+async function raisePetWindow() {
+  if (runtime === 'tauri') {
+    await tauriInvokeSilent('raise_pet_window');
+    return;
+  }
+  if (runtime === 'electron') {
+    await callElectronApi('raisePetWindow');
+  }
+}
+
+/**
+ * 读取开机自启状态（`C-AUTOSTART@1`）。
+ * @returns {Promise<boolean>} 失败 / 不支持 → false
+ */
+async function getAutostart() {
+  if (runtime === 'tauri') return (await tauriInvokeSilent('get_autostart')) === true;
+  if (runtime === 'electron') return (await callElectronApi('getAutostart')) === true;
+  return false;
+}
+
+/**
+ * 设置开机自启（`C-AUTOSTART@1`）。
+ * @param {boolean} enabled
+ * @returns {Promise<boolean>} 是否成功
+ */
+async function setAutostart(enabled) {
+  const flag = enabled === true;
+  if (runtime === 'tauri') {
+    return (await tauriInvokeSilent('set_autostart', { enabled: flag })) === true;
+  }
+  if (runtime === 'electron') {
+    return (await callElectronApi('setAutostart', flag)) === true;
+  }
+  return false;
+}
+
+/**
+ * 上报一条前端异常（`C-FRONTEND-LOG@1`）：只传 message/stack/source，由外壳落盘。
+ * 绝不在前端打印或持久化完整对象，避免密钥等敏感内容外泄。
+ * @param {{message?:string, stack?:string, source?:string}} payload
+ * @returns {Promise<void>}
+ */
+async function reportFrontendError(payload) {
+  const input = payload && typeof payload === 'object' ? payload : {};
+  const message = truncateUnicode(typeof input.message === 'string' ? input.message : '', 2000);
+  if (!message) return;
+  const stack = truncateUnicode(typeof input.stack === 'string' ? input.stack : '', 4000);
+  const source = truncateUnicode(typeof input.source === 'string' ? input.source : 'main', 64);
+  if (runtime === 'tauri') {
+    await tauriInvokeSilent('log_frontend_error', { message, stack, source });
+    return;
+  }
+  if (runtime === 'electron') {
+    await callElectronApi('logFrontendError', { message, stack, source });
+  }
 }
 
 /* ==========================================================================
@@ -1586,7 +1788,7 @@ const CHAT_FONT_SIZE_MIN = 12;
 const CHAT_FONT_SIZE_MAX = 48;
 /** 气泡描边宽度合法范围（C-CHAT-PREFS@3）；上限另受「≤字号/8」约束 */
 const CHAT_STROKE_WIDTH_MIN = 0;
-const CHAT_STROKE_WIDTH_MAX = 4;
+const CHAT_STROKE_WIDTH_MAX = 2;
 /** 聊天单条输入最大 Unicode 字符数（与后端 send_chat_input 一致） */
 const CHAT_INPUT_MAX = 4000;
 /** 聊天日志最多条数 / 单条内容最大 Unicode 字符数 */
@@ -1677,7 +1879,11 @@ function normalizeChatStrokeColor(value) {
  */
 function normalizeChatFontFamily(value) {
   const raw = typeof value === 'string' ? value : '';
-  const filtered = raw.replace(CHAT_FONT_DISALLOWED_RE, '').trim();
+  // 注册表字体别名（`Microsoft YaHei & Microsoft YaHei UI`）里的 `&` 会让 CSS 整条声明失效：
+  // 先截断到首个别名分隔符，再过滤注入字符并折叠空白（与后端 chat.rs 同式）。
+  const cut = raw.search(/[&＆]/);
+  const head = cut === -1 ? raw : raw.slice(0, cut);
+  const filtered = head.replace(CHAT_FONT_DISALLOWED_RE, '').replace(/\s+/g, ' ').trim();
   return truncateUnicode(
     filtered || DEFAULT_CHAT_PREFS.bubbleFontFamily,
     CHAT_FONT_FAMILY_MAX
@@ -1701,9 +1907,9 @@ function normalizeChatFontSize(value) {
 /**
  * 归一气泡描边宽度（C-CHAT-PREFS@3，与 Tauri / Electron 后端**逐字同式**）：
  *   1. 非 number / 非有限数 → 0.4；
- *   2. 先钳到 0..4；
+ *   2. 先钳到 0..2；
  *   3. 再钳到 `validFontSize(fontSize) / 8`（字号非法 → 18）；
- *   4. 保留 1 位小数（0 为合法值）。
+ *   4. 保留 2 位小数（0 为合法值，滑块步进 0.05）。
  * @param {*} raw 描边宽度
  * @param {*} fontSize 联动字号
  * @returns {number}
@@ -1714,7 +1920,7 @@ function normalizeStrokeWidth(raw, fontSize) {
     : DEFAULT_CHAT_PREFS.bubbleStrokeWidth;
   const width = Math.min(Math.max(base, CHAT_STROKE_WIDTH_MIN), CHAT_STROKE_WIDTH_MAX);
   const font = normalizeChatFontSize(fontSize);
-  return Math.round(Math.min(width, font / 8) * 10) / 10;
+  return Math.round(Math.min(width, font / 8) * 100) / 100;
 }
 
 /**
@@ -2857,6 +3063,7 @@ export const bridge = {
   onPomodoroChanged,
   onPomodoroComplete,
   getLlmConfig,
+  getLlmApiKey,
   setLlmConfig,
   llmChat,
   // ── C-LLM@2.3 / C-THEME@1.3：模型列表 + 主题（仅新增） ──
@@ -2895,6 +3102,13 @@ export const bridge = {
   clearAllMemory,
   checkLatestRelease,
   openExternalUrl,
+
+  // ── C-LLM-STREAM@1 / C-BUBBLE-ZORDER@1 / C-AUTOSTART@1 / C-FRONTEND-LOG@1（2.0.7 新增） ──
+  llmChatStream,
+  raisePetWindow,
+  getAutostart,
+  setAutostart,
+  reportFrontendError,
 
   /** 外部模型协议基址（Electron：'petmodels://local/'；Tauri / 浏览器为空串） */
   modelsBaseUrl,
@@ -2943,7 +3157,13 @@ export {
   setMemorySummary,
   clearAllMemory,
   checkLatestRelease,
-  openExternalUrl
+  openExternalUrl,
+  // C-LLM-STREAM@1 / C-AUTOSTART@1 / C-FRONTEND-LOG@1（2.0.7 新增）
+  llmChatStream,
+  raisePetWindow,
+  getAutostart,
+  setAutostart,
+  reportFrontendError
 };
 
 export default bridge;

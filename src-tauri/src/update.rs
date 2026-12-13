@@ -4,9 +4,16 @@
 //! 请求 `Aerdgareo/MoeDesktopPet` 的最新 release，与当前运行版本做 semver 比较，
 //! 返回三态结果（`update` / `latest` / `error`），供「关于」页展示。
 //!
+//! # 版本发现通道
+//! `https://api.github.com/.../releases/latest` 在部分网络环境下不可达，
+//! 因此改为请求 `https://github.com/{owner}/{repo}/releases/latest`（可达），
+//! **禁用自动重定向**，从 302 响应的 `Location` 头
+//! （形如 `https://github.com/Aerdgareo/MoeDesktopPet/releases/tag/v2.0.0`）
+//! 中解析出 tag，去 `v` 前缀即最新版本号。
+//!
 //! # 约束
-//! * 只读公开 GitHub API；**不发送**任何用户 Key / 配置 / 遥测；
-//! * 超时 8s；超时 / 网络错误 / 非 2xx / JSON 无法解析 -> `status = "error"`；
+//! * 只读公开 GitHub 页面；**不发送**任何用户 Key / 配置 / 遥测；
+//! * 超时 8s；超时 / 网络错误 / 非 3xx / 缺少 Location / 无法解析 -> `status = "error"`；
 //! * **不下载、不安装、不写配置**；
 //! * 错误文本一律脱敏为通用文案（不含响应体 / 内部错误细节）；
 //! * 发布页 URL 固定为 `https://github.com/Aerdgareo/MoeDesktopPet/releases/latest`。
@@ -15,21 +22,20 @@ use std::cmp::Ordering;
 use std::time::Duration;
 
 use serde::Serialize;
-use serde_json::Value as JsonValue;
 use tauri::AppHandle;
 
-/// GitHub 最新 release API。
-const RELEASE_API_URL: &str = "https://api.github.com/repos/Aerdgareo/MoeDesktopPet/releases/latest";
+/// 最新 release 发现入口：github.com 会 302 到 `/releases/tag/{tag}`。
+const RELEASE_LATEST_URL: &str = "https://github.com/Aerdgareo/MoeDesktopPet/releases/latest";
 /// 固定发布页 URL（不做任何跳转参数拼接）。
 pub const RELEASE_PAGE_URL: &str = "https://github.com/Aerdgareo/MoeDesktopPet/releases/latest";
 /// 请求超时（8 秒）。
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
-/// `Accept` 头：GitHub 推荐的 JSON 媒体类型。
-const ACCEPT_HEADER: &str = "application/vnd.github+json";
-/// `User-Agent`：GitHub API 强制要求。
+/// `User-Agent`：GitHub 要求带 UA 的客户端才稳定返回重定向。
 const USER_AGENT: &str = "MoeDesktopPet";
 /// 脱敏后的网络失败文案。
 const ERROR_NETWORK: &str = "网络失败";
+/// release tag 在 URL 路径中的固定片段。
+const TAG_PATH_MARKER: &str = "/releases/tag/";
 
 /// 更新检查结果（双壳 / 桥一致；可选字段为 `None` 时不序列化）。
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -50,8 +56,33 @@ pub struct UpdateResult {
 }
 
 // ---------------------------------------------------------------------------
-// 纯函数：版本解析与三态决策
+// 纯函数：重定向解析、版本解析与三态决策
 // ---------------------------------------------------------------------------
+
+/// 从重定向 `Location` 中解析 release tag（纯函数）。
+///
+/// 只认包含 `/releases/tag/` 的 URL（绝对或相对均可），
+/// 取该片段之后、查询串 `?` / 片段 `#` 之前的部分，并去掉尾部 `/`。
+/// 形如 `https://github.com/Aerdgareo/MoeDesktopPet/releases/tag/v2.0.0`
+/// -> `Some("v2.0.0")`；`.../releases/latest`（无 tag）-> `None`。
+fn parse_tag_from_location(location: &str) -> Option<String> {
+    let trimmed = location.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let after_marker = trimmed.split_once(TAG_PATH_MARKER)?.1;
+    let tag = after_marker
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("")
+        .trim()
+        .trim_end_matches('/');
+    if tag.is_empty() {
+        None
+    } else {
+        Some(tag.to_string())
+    }
+}
 
 /// 解析版本号：去一个前导 `v`，要求 `major.minor.patch` 三段均为十进制数字。
 fn parse_version(text: &str) -> Option<(u64, u64, u64)> {
@@ -123,39 +154,37 @@ fn build_result(current_version: &str, latest_tag: Option<&str>) -> UpdateResult
     }
 }
 
-/// 从 GitHub release JSON 中提取 `tag_name`（非空字符串）。
-fn extract_tag_name(body: &str) -> Option<String> {
-    let value: JsonValue = serde_json::from_str(body).ok()?;
-    let tag = value.get("tag_name")?.as_str()?.trim();
-    if tag.is_empty() {
-        None
-    } else {
-        Some(tag.to_string())
-    }
-}
-
 // ---------------------------------------------------------------------------
 // 网络请求
 // ---------------------------------------------------------------------------
 
-/// 请求 GitHub 最新 release 的 `tag_name`；任何失败均返回通用错误。
+/// 请求 `releases/latest` 并从 302 `Location` 解析最新 tag；任何失败均返回 `Err`。
+///
+/// 不使用 `api.github.com`：该域在部分网络不可达；`github.com` 的
+/// `/releases/latest` 会 302 到 `/releases/tag/{tag}`，其 `Location` 即最新 tag。
 async fn fetch_latest_tag() -> Result<String, ()> {
     let client = reqwest::Client::builder()
         .timeout(REQUEST_TIMEOUT)
+        // 关键：禁用自动重定向，保留 302 以便读取 Location 头。
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|_| ())?;
     let response = client
-        .get(RELEASE_API_URL)
-        .header("Accept", ACCEPT_HEADER)
-        .header("User-Agent", USER_AGENT)
+        .get(RELEASE_LATEST_URL)
+        .header(reqwest::header::USER_AGENT, USER_AGENT)
         .send()
         .await
         .map_err(|_| ())?;
-    if !response.status().is_success() {
+    // 只接受 3xx；200（无跳转，例如无 release）等一律视为失败。
+    if !response.status().is_redirection() {
         return Err(());
     }
-    let body = response.text().await.map_err(|_| ())?;
-    extract_tag_name(&body).ok_or(())
+    let location = response
+        .headers()
+        .get(reqwest::header::LOCATION)
+        .and_then(|value| value.to_str().ok())
+        .ok_or(())?;
+    parse_tag_from_location(location).ok_or(())
 }
 
 // ---------------------------------------------------------------------------
@@ -181,6 +210,72 @@ pub async fn check_latest_release(app: AppHandle) -> UpdateResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_tag_from_location_reads_redirect_target() {
+        // GitHub 实际返回的 Location 形态（绝对 URL）。
+        assert_eq!(
+            parse_tag_from_location(
+                "https://github.com/Aerdgareo/MoeDesktopPet/releases/tag/v2.0.0"
+            )
+            .as_deref(),
+            Some("v2.0.0")
+        );
+        // 尾部斜杠 / 查询串 / 片段均不影响提取。
+        assert_eq!(
+            parse_tag_from_location("https://github.com/Aerdgareo/MoeDesktopPet/releases/tag/v2.0.0/")
+                .as_deref(),
+            Some("v2.0.0")
+        );
+        assert_eq!(
+            parse_tag_from_location(
+                "https://github.com/Aerdgareo/MoeDesktopPet/releases/tag/v2.0.0?expanded=true"
+            )
+            .as_deref(),
+            Some("v2.0.0")
+        );
+        // 相对 Location 亦可解析。
+        assert_eq!(
+            parse_tag_from_location("/Aerdgareo/MoeDesktopPet/releases/tag/1.1.0").as_deref(),
+            Some("1.1.0")
+        );
+        // 前后空白被忽略。
+        assert_eq!(
+            parse_tag_from_location("  https://github.com/Aerdgareo/MoeDesktopPet/releases/tag/v1.2.3  ")
+                .as_deref(),
+            Some("v1.2.3")
+        );
+    }
+
+    #[test]
+    fn parse_tag_from_location_rejects_non_tag_locations() {
+        // 未跳转到具体 tag（例如落到 /releases/latest 页面本身）。
+        for bad in [
+            "",
+            "   ",
+            "https://github.com/Aerdgareo/MoeDesktopPet/releases/latest",
+            "https://github.com/Aerdgareo/MoeDesktopPet",
+            "https://github.com/Aerdgareo/MoeDesktopPet/releases/tag/",
+            "https://github.com/Aerdgareo/MoeDesktopPet/releases/tag/?x=1",
+            "not a url",
+        ] {
+            assert_eq!(parse_tag_from_location(bad), None, "`{bad}` 应无法解析出 tag");
+        }
+    }
+
+    #[test]
+    fn build_result_uses_tag_parsed_from_redirect_location() {
+        let location =
+            "https://github.com/Aerdgareo/MoeDesktopPet/releases/tag/v1.2.0";
+        let tag = parse_tag_from_location(location);
+        let result = build_result("1.1.0", tag.as_deref());
+        assert_eq!(result.status, "update");
+        assert_eq!(result.latest_version.as_deref(), Some("1.2.0"));
+        assert_eq!(result.release_url, RELEASE_PAGE_URL);
+        assert!(result.error.is_none());
+        // 仍未依赖 api.github.com。
+        assert!(!RELEASE_PAGE_URL.contains("api.github.com"));
+    }
 
     #[test]
     fn parse_version_accepts_semver_with_optional_v_prefix() {
@@ -239,14 +334,5 @@ mod tests {
         let result = build_result("not-a-version", Some("v1.2.0"));
         assert_eq!(result.status, "error");
         assert_eq!(result.error.as_deref(), Some(ERROR_NETWORK));
-    }
-
-    #[test]
-    fn extract_tag_name_reads_github_release_payload() {
-        let body = r#"{"tag_name":"v1.2.3","name":"release"}"#;
-        assert_eq!(extract_tag_name(body).as_deref(), Some("v1.2.3"));
-        assert_eq!(extract_tag_name(r#"{"tag_name":"  "}"#), None);
-        assert_eq!(extract_tag_name(r#"{"other":"v1.2.3"}"#), None);
-        assert_eq!(extract_tag_name("not json"), None);
     }
 }

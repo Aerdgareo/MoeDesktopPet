@@ -2,7 +2,7 @@
 ; 载荷：src-tauri/target/release/MoeDesktopPet.exe（x64）或 target/i686-pc-windows-msvc/release/...（x86）
 ; 覆盖升级：安装前检测旧版 DesktopPetWeb/DesktopPet，静默卸载并清理旧默认目录/进程/快捷方式。
 
-#define AppVer "2.0.0"
+#define AppVer "2.1.4"
 #ifndef SRC
   #define SRC "target\release"
 #endif
@@ -18,8 +18,8 @@ AppId={{4C7D9E12-6A8B-4F30-9D51-2B7E8C0A6F13}
 AppName=MoeDesktopPet
 AppVersion={#AppVer}
 AppPublisher=Aerdgareo
-VersionInfoVersion=2.0.0.0
-VersionInfoProductVersion=2.0.0
+VersionInfoVersion=2.1.4.0
+VersionInfoProductVersion=2.1.4
 VersionInfoProductName=MoeDesktopPet
 VersionInfoCompany=Aerdgareo
 VersionInfoDescription=MoeDesktopPet Tauri 版安装程序

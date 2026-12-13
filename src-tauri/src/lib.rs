@@ -106,6 +106,145 @@ fn quit(app: AppHandle) {
     app.exit(0);
 }
 
+/// 把桌宠主窗口重新提升到置顶层，使气泡盖住聊天输入条窗口（`C-BUBBLE-ZORDER@1`）。
+///
+/// 仅在主窗口当前仍是「置顶」时才重新断言置顶（重新 SetWindowPos 会把窗口提到
+/// 置顶窗口组的最上层）；用户关闭置顶后不强行改动其偏好。
+///
+/// 前端调用：`invoke('raise_pet_window')`。
+#[tauri::command]
+fn raise_pet_window(app: AppHandle) -> Result<(), String> {
+    if let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) {
+        // 已置顶时：先取消再置顶，强制 SetWindowPos(HWND_TOPMOST) 重新排序，
+        // 才能把主窗提到同为置顶窗口的聊天输入条之上（同值重复设置通常被当成 no-op）。
+        if window.is_always_on_top().unwrap_or(true) {
+            let _ = window.set_always_on_top(false);
+            let _ = window.set_always_on_top(true);
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// 开机自启（C-AUTOSTART@1）：写 HKCU\...\Run，与 Electron 壳同名值保持一致
+// ---------------------------------------------------------------------------
+
+/// 开机自启注册表位置（当前用户，无需管理员权限）。
+const AUTOSTART_REG_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+/// 开机自启注册表值名（Electron 壳以 `app.setLoginItemSettings({ name })` 写同一值名）。
+const AUTOSTART_VALUE_NAME: &str = "MoeDesktopPet";
+/// Windows 下隐藏 `reg.exe` 控制台窗口，避免每次检查都闪黑框。
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// 调用注册表工具（`reg.exe`），失败只返回可读错误。
+fn run_reg(args: &[&str]) -> Result<std::process::Output, String> {
+    let mut command = std::process::Command::new("reg");
+    command.args(args);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
+        .output()
+        .map_err(|e| format!("调用注册表工具失败: {e}"))
+}
+
+/// 查询是否已设置开机自启（前端 `invoke('get_autostart')`）。
+#[tauri::command]
+fn get_autostart() -> bool {
+    match run_reg(&["query", AUTOSTART_REG_KEY, "/v", AUTOSTART_VALUE_NAME]) {
+        Ok(out) if out.status.success() => {
+            let text = String::from_utf8_lossy(&out.stdout).to_lowercase();
+            text.contains("moedesktoppet")
+        }
+        _ => false,
+    }
+}
+
+/// 开启 / 关闭开机自启（前端 `invoke('set_autostart', { enabled })`）。
+///
+/// 开启：写入当前 exe 绝对路径；关闭：删除同名值（值不存在也视为成功）。
+#[tauri::command]
+fn set_autostart(enabled: bool) -> Result<bool, String> {
+    if enabled {
+        let exe = std::env::current_exe().map_err(|e| format!("读取程序路径失败: {e}"))?;
+        let value = format!("\"{}\"", exe.display());
+        let out = run_reg(&[
+            "add",
+            AUTOSTART_REG_KEY,
+            "/v",
+            AUTOSTART_VALUE_NAME,
+            "/t",
+            "REG_SZ",
+            "/d",
+            &value,
+            "/f",
+        ])?;
+        Ok(out.status.success())
+    } else {
+        let out = run_reg(&["delete", AUTOSTART_REG_KEY, "/v", AUTOSTART_VALUE_NAME, "/f"])?;
+        Ok(out.status.success() || !get_autostart())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 前端异常日志（C-FRONTEND-LOG@1）：落盘到应用日志目录，便于用户反馈
+// ---------------------------------------------------------------------------
+
+/// 单条日志最大写入长度（字符），防止异常对象序列化后无限膨胀。
+const FRONTEND_LOG_TEXT_MAX: usize = 4000;
+/// 日志文件轮转阈值（字节）。
+const FRONTEND_LOG_MAX_BYTES: u64 = 1_048_576;
+
+/// 截断到 `max` 个字符（按字符而非字节，避免截断出乱码）。
+fn clip_chars(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    text.chars().take(max).collect()
+}
+
+/// 追加一条前端异常日志（前端 `invoke('log_frontend_error', { message, stack, source })`）。
+#[tauri::command]
+fn log_frontend_error(
+    app: AppHandle,
+    message: String,
+    stack: Option<String>,
+    source: Option<String>,
+) -> Result<(), String> {
+    let dir = app
+        .path()
+        .app_log_dir()
+        .map_err(|e| format!("读取日志目录失败: {e}"))?;
+    fs::create_dir_all(&dir).map_err(|e| format!("创建日志目录失败: {e}"))?;
+    let path = dir.join("frontend.log");
+    if let Ok(meta) = fs::metadata(&path) {
+        if meta.len() > FRONTEND_LOG_MAX_BYTES {
+            let _ = fs::rename(&path, dir.join("frontend.log.1"));
+        }
+    }
+    let millis = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let line = format!(
+        "[{millis}] source={} msg={}\nstack={}\n",
+        clip_chars(source.as_deref().unwrap_or("-"), 64),
+        clip_chars(&message, FRONTEND_LOG_TEXT_MAX / 2),
+        clip_chars(stack.as_deref().unwrap_or(""), FRONTEND_LOG_TEXT_MAX)
+    );
+    use std::io::Write;
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .map_err(|e| format!("打开日志文件失败: {e}"))?;
+    file.write_all(line.as_bytes())
+        .map_err(|e| format!("写入日志失败: {e}"))
+}
+
 /// 移动窗口：支持「相对偏移」与「绝对定位」两种调用方式。
 ///
 /// * 相对：`invoke('move_window', { dx, dy })`
@@ -622,7 +761,8 @@ fn write_import_root(app: &AppHandle, value: Option<&str>) -> Result<Option<Stri
 /// 依据入口文件名判定 Live2D 运行时版本。
 fn detect_model_type(file_name: &str) -> String {
     let lower = file_name.to_lowercase();
-    if lower.ends_with(".model.json") {
+    // Cubism2 的标准入口文件名就是 `model.json`（裸名，无前缀），也要判为 Cubism2
+    if lower == "model.json" || lower.ends_with(".model.json") {
         "Cubism2".to_string()
     } else {
         "Cubism4".to_string()
@@ -646,7 +786,8 @@ fn find_entry_file(dir: &Path) -> Option<(String, String)> {
         if lower.ends_with(".model3.json") {
             return Some((name.clone(), detect_model_type(&name)));
         }
-        if lower.ends_with(".model.json") {
+        // Cubism2：`model.json`（标准裸名）或 `xxx.model.json`
+        if lower == "model.json" || lower.ends_with(".model.json") {
             fallback = Some((name.clone(), detect_model_type(&name)));
         }
     }
@@ -1644,7 +1785,12 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             set_interactive,
             set_always_on_top,
+            raise_pet_window,
             quit,
+            // 开机自启 / 前端异常日志（C-AUTOSTART@1、C-FRONTEND-LOG@1）
+            get_autostart,
+            set_autostart,
+            log_frontend_error,
             move_window,
             set_visible,
             toggle_visible,
@@ -1678,8 +1824,12 @@ pub fn run() {
             pomodoro::pomodoro_reset,
             // 大模型代理（C-LLM@1）
             llm::get_llm_config,
+            // 显式明文回读（仅供设置页「小眼睛」；日志不打印返回值）
+            llm::get_llm_api_key,
             llm::set_llm_config,
             llm::llm_chat,
+            // 流式聊天（C-LLM-STREAM@1）：分片经 `pet-chat-stream` 事件推送
+            llm::llm_chat_stream,
             // 大模型模型列表（C-LLM@2）
             llm::list_llm_models,
             // 主题偏好（C-THEME@1）：config.json 顶层 theme（RMW）

@@ -481,6 +481,14 @@ export function createInstancePanel(deps) {
     element: root,
     setInstances,
     setLimit,
-    destroy
+    destroy,
+    /**
+     * 当前选中的实例 id（含本地乐观选中，未等到 PetState 回推也可用）。
+     * 供「模型」列表点击切换时限定替换目标。
+     * @returns {string|null}
+     */
+    getActiveId() {
+      return currentActiveId || null;
+    }
   };
 }

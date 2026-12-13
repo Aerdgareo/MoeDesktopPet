@@ -13,6 +13,8 @@
 //!
 //! # 清洗规则（与 Electron 壳一致）
 //! * 去掉 `(TrueType)` / `(OpenType)` 后缀；
+//! * 去掉 `&` 之后的别名段（注册表值名常为 `Microsoft YaHei & Microsoft YaHei UI`，
+//!   `&` 会让 CSS `font-family` 整条声明失效，导致「换了字体但没效果」）；
 //! * trim；丢弃空串与长度 >128 的项；
 //! * 大小写不敏感去重（保留首次出现的大小写形式）；
 //! * 按大小写不敏感的字典序（近似 `localeCompare('en')`）排序；
@@ -53,19 +55,27 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// * 只输出属性名（即字体显示名），不输出文件路径。
 #[cfg(windows)]
 const FONT_ENUM_SCRIPT: &str = r#"
+$OutputEncoding = [System.Text.Encoding]::UTF8
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $keys = @(
   'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts',
   'HKCU:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts'
 )
+$names = New-Object 'System.Collections.Generic.List[string]'
 foreach ($key in $keys) {
   if (Test-Path $key) {
     $props = (Get-ItemProperty -Path $key -ErrorAction SilentlyContinue).PSObject.Properties
     foreach ($prop in $props) {
-      if ($prop.Name -notlike 'PS*') { Write-Output $prop.Name }
+      if ($prop.Name -notlike 'PS*') { $names.Add([string]$prop.Name) }
     }
   }
 }
+# 强制以 UTF-8 字节写入标准输出，绕开 PowerShell 5.1 重定向管道的 GBK 默认编码，避免中文字体名乱码
+$enc = New-Object System.Text.UTF8Encoding($false)
+$writer = New-Object System.IO.StreamWriter([Console]::OpenStandardOutput(), $enc)
+$writer.AutoFlush = $true
+foreach ($n in $names) { $writer.WriteLine($n) }
+$writer.Flush()
 "#;
 
 /// 系统字体列表（前端 `SystemFontList`）。
@@ -102,14 +112,25 @@ fn strip_font_type_suffix(raw: &str) -> &str {
     trimmed
 }
 
-/// 清洗字体名：去类型后缀 / trim / 丢弃空与超长项 / 大小写不敏感去重 / 排序 / 截断。
+/// 去掉字体族别名段：注册表值名形如 `Microsoft YaHei & Microsoft YaHei UI`，
+/// `&` 不是合法的 CSS `font-family` 族名字符，保留它会让整条声明失效（字体设置看似无效），
+/// 故只保留首个 `&` 之前的族名。
+fn strip_font_alias(raw: &str) -> &str {
+    match raw.find(['&', '＆']) {
+        Some(idx) => raw[..idx].trim_end(),
+        None => raw,
+    }
+}
+
+/// 清洗字体名：去类型后缀 / 去别名段 / trim / 丢弃空与超长项 / 大小写不敏感去重 / 排序 / 截断。
 fn clean_font_names(raw: Vec<String>) -> Vec<String> {
     let mut seen: HashSet<String> = HashSet::new();
     let mut out: Vec<String> = Vec::new();
 
     for line in raw {
         // 首行可能带 UTF-8 BOM，逐行清除以防名字被污染。
-        let name = strip_font_type_suffix(line.trim_start_matches('\u{feff}')).trim();
+        let base = strip_font_type_suffix(line.trim_start_matches('\u{feff}'));
+        let name = strip_font_alias(base).trim();
         if name.is_empty() || name.chars().count() > MAX_FONT_NAME_CHARS {
             continue;
         }

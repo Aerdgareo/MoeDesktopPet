@@ -270,6 +270,15 @@ function createPetInteraction(deps) {
     if (typeof modelLoaderRef.getContentBounds === 'function') {
       try {
         const cb = modelLoaderRef.getContentBounds(model);
+        // 优先「逐部件矩形」命中：并集大矩形会把人物四周透明留白算进去，
+        // 旧版模型（无 HitAreas / 画布留白大）会出现「离人物很远也能点中/被缩放」。
+        if (cb && Array.isArray(cb.rects) && cb.rects.length > 0) {
+          for (let i = 0; i < cb.rects.length; i += 1) {
+            const r = cb.rects[i];
+            if (x >= r.x && x <= r.x + r.width && y >= r.y && y <= r.y + r.height) return true;
+          }
+          return false;
+        }
         if (cb && cb.width > 0 && cb.height > 0) {
           return x >= cb.x && x <= cb.x + cb.width && y >= cb.y && y <= cb.y + cb.height;
         }

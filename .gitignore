@@ -14,6 +14,8 @@ web/vendor/live2dcubismcore.min.js
 # 本地备份与本机构建产物
 _models_backup/
 dist/
+# Inno Setup 构建产物（安装包不入库）
+dist-inno/
 # build logs & verification evidence
 *.log
 .resultverify/

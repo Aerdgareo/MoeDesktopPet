@@ -5,12 +5,11 @@
  * 原独立「文字样式」窗的控件与逻辑整体迁入本页，不再弹出独立窗口：
  *   - 文字样式：文字颜色 / 外色（描边）/ 字号(默认 18) / 描边宽度(0=无描边, 默认 0.4, 上限 4 且 ≤字号/8)
  *           / 字体下拉 / 实时预览（与主气泡同式）；
- *   - 关于：作者 GitHub / 检查更新（update/latest/error 三态）/ 打开发布页。
  *   - 导出聊天记录已迁至设置窗「对话与记忆」页（本页不再提供导出）。
+ *   （原「关于」区已拆至独立「关于」页 aboutTab.js。）
  *
  * 契约：C-CHAT-PREFS@3（7 字段读写，本页只保存 5 个样式字段）、C-BUBBLE@3（同式描边纯函数）、
- *       C-FONT-LIST@1、C-APP-INFO@1（版本由设置窗 header 展示）、C-UPDATE-CHECK@1、
- *       C-EXTERNAL-LINK@1、C-BRIDGE@3、C-I18N@1。
+ *       C-FONT-LIST@1、C-BRIDGE@3、C-I18N@1。
  *
  * 安全/降级：不读 Key、不写独立配置、不打印正文；bridge/i18n 方法缺失或异常一律安全降级。
  *
@@ -59,8 +58,6 @@ const SAVE_WHITELIST = Object.freeze([
   'bubbleStrokeWidth'
 ]);
 
-const AUTHOR_URL = 'https://github.com/Aerdgareo/MoeDesktopPet';
-const RELEASE_URL = 'https://github.com/Aerdgareo/MoeDesktopPet/releases/latest';
 
 const DEFAULT_DEBOUNCE_MS = 300;
 const RESET_CONFIRM_TIMEOUT_MS = 5000;
@@ -86,18 +83,7 @@ const MESSAGES = {
     'textStyle.resetDefault.done': '已恢复默认外观',
     'textStyle.resetDefault.failed': '恢复默认失败，已回滚',
     'textStyle.resetDefault.busy': '正在保存，请稍候',
-    'textStyle.fontFallback': '未能读取系统字体，已使用默认字体列表',
-    'textStyle.about.title': '关于',
-    'textStyle.about.description': '本应用为开源自托管的桌面宠物，代码托管在 GitHub。',
-    'textStyle.about.author': '作者 GitHub',
-    'textStyle.update.check': '检查更新',
-    'textStyle.update.checking': '检查中…',
-    'textStyle.update.available': '有新版本 v{version}',
-    'textStyle.update.latest': '已是最新',
-    'textStyle.update.error': '网络失败',
-    'textStyle.update.openRelease': '打开发布页',
-    'textStyle.link.opened': '已在浏览器打开',
-    'textStyle.link.failed': '无法打开浏览器链接'
+    'textStyle.fontFallback': '未能读取系统字体，已使用默认字体列表'
   },
   en: {
     'textStyle.section.appearance': 'Text Style',
@@ -117,18 +103,7 @@ const MESSAGES = {
     'textStyle.resetDefault.done': 'Default appearance restored',
     'textStyle.resetDefault.failed': 'Failed to reset defaults; reverted',
     'textStyle.resetDefault.busy': 'Saving, please wait',
-    'textStyle.fontFallback': 'Failed to read system fonts, using default list',
-    'textStyle.about.title': 'About',
-    'textStyle.about.description': 'This desktop pet is open-source and self-hosted; the code is hosted on GitHub.',
-    'textStyle.about.author': "Author's GitHub",
-    'textStyle.update.check': 'Check for updates',
-    'textStyle.update.checking': 'Checking…',
-    'textStyle.update.available': 'New version available v{version}',
-    'textStyle.update.latest': 'Up to date',
-    'textStyle.update.error': 'Network failed',
-    'textStyle.update.openRelease': 'Open releases',
-    'textStyle.link.opened': 'Opened in browser',
-    'textStyle.link.failed': 'Failed to open browser link'
+    'textStyle.fontFallback': 'Failed to read system fonts, using default list'
   }
 };
 
@@ -153,7 +128,11 @@ function normalizeFontSize(value, fallback = DEFAULT_FONT_SIZE) {
 
 function normalizeFontFamily(value) {
   if (typeof value !== 'string') return DEFAULT_FONT_FAMILY;
-  const filtered = value.replace(FONT_DISALLOWED_RE, '').trim();
+  // 注册表字体别名（`Microsoft YaHei & Microsoft YaHei UI`）里的 `&` 会让 CSS 整条失效，
+  // 只保留首个 `&` 之前的族名（与 bridge / bubble / 后端同式）
+  const cut = value.search(/[&＆]/);
+  const head = cut === -1 ? value : value.slice(0, cut);
+  const filtered = head.replace(FONT_DISALLOWED_RE, '').trim();
   const chars = Array.from(filtered);
   const truncated = chars.length > FONT_FAMILY_MAX ? chars.slice(0, FONT_FAMILY_MAX).join('') : filtered;
   return truncated || DEFAULT_FONT_FAMILY;
@@ -189,7 +168,7 @@ function toArray(list) {
  * @param {object} [deps.bridge] 统一桥
  * @param {object} [deps.document] document（测试注入；默认全局）
  * @param {number} [deps.debounceMs] 保存防抖（默认 300）
- * @returns {{dispose:Function, els:object, getCurrent:Function, getPersisted:Function, flushPendingSave:Function, checkForUpdates:Function, openAuthor:Function}}
+ * @returns {{dispose:Function, els:object, getCurrent:Function, getPersisted:Function, flushPendingSave:Function, resetToDefaults:Function}}
  */
 export function createTextStyleTab(container, deps = {}) {
   if (!container || typeof container.appendChild !== 'function') {
@@ -224,8 +203,7 @@ export function createTextStyleTab(container, deps = {}) {
     saveTimer: 0,
     saving: false,
     pendingAgain: false,
-    checkingUpdate: false,
-    lastUpdateResult: null,
+
     fontFallback: false,
     resetConfirm: false,
     resetTimer: 0,
@@ -304,8 +282,8 @@ export function createTextStyleTab(container, deps = {}) {
     els.strokeWidth = el('input', 'tsa-range');
     els.strokeWidth.type = 'range';
     els.strokeWidth.min = '0';
-    els.strokeWidth.max = '4';
-    els.strokeWidth.step = '0.1';
+    els.strokeWidth.max = '2';
+    els.strokeWidth.step = '0.05';
     els.strokeWidth.dataset.role = 'ts-stroke-width';
     els.strokeWidth.value = String(DEFAULT_STROKE_WIDTH);
     els.strokeWidthValue = el('output', 'tsa-range-value', `${DEFAULT_STROKE_WIDTH} px`);
@@ -348,43 +326,6 @@ export function createTextStyleTab(container, deps = {}) {
     previewBlock.appendChild(els.preview);
 
 
-    // —— 关于区 ——
-    const aboutBlock = el('div', 'tsa-block');
-    aboutBlock.appendChild(eli('h2', 'tsa-section-title', 'textStyle.about.title', '关于'));
-    aboutBlock.appendChild(eli('p', 'tsa-about-desc', 'textStyle.about.description', '本应用为开源自托管的桌面宠物，代码托管在 GitHub。'));
-
-    const aboutActions = el('div', 'tsa-actions tsa-actions--stack');
-    els.openAuthor = el('button', 'tsa-btn');
-    els.openAuthor.type = 'button';
-    els.openAuthor.dataset.role = 'ts-open-author';
-    els.openAuthor.textContent = tr('textStyle.about.author', undefined, '作者 GitHub');
-    staticTexts.push([els.openAuthor, 'textStyle.about.author', '作者 GitHub']);
-
-    els.checkUpdate = el('button', 'tsa-btn');
-    els.checkUpdate.type = 'button';
-    els.checkUpdate.dataset.role = 'ts-check-update';
-    els.checkUpdate.textContent = tr('textStyle.update.check', undefined, '检查更新');
-    staticTexts.push([els.checkUpdate, 'textStyle.update.check', '检查更新']);
-
-    els.openRelease = el('button', 'tsa-btn tsa-btn--primary');
-    els.openRelease.type = 'button';
-    els.openRelease.dataset.role = 'ts-open-release';
-    els.openRelease.textContent = tr('textStyle.update.openRelease', undefined, '打开发布页');
-    staticTexts.push([els.openRelease, 'textStyle.update.openRelease', '打开发布页']);
-    els.openRelease.hidden = true;
-    els.openRelease.setAttribute('hidden', '');
-
-    aboutActions.appendChild(els.openAuthor);
-    aboutActions.appendChild(els.checkUpdate);
-    aboutActions.appendChild(els.openRelease);
-
-    els.updateStatus = el('div', 'tsa-update-status');
-    els.updateStatus.dataset.role = 'ts-update-status';
-    els.updateStatus.setAttribute('aria-live', 'polite');
-
-    aboutBlock.appendChild(aboutActions);
-    aboutBlock.appendChild(els.updateStatus);
-
     // —— 状态行 ——
     els.status = el('div', 'tsa-status');
     els.status.dataset.role = 'ts-status';
@@ -393,7 +334,6 @@ export function createTextStyleTab(container, deps = {}) {
     root.appendChild(appearanceBlock);
     root.appendChild(previewBlock);
 
-    root.appendChild(aboutBlock);
     root.appendChild(els.status);
     container.appendChild(root);
   }
@@ -431,7 +371,7 @@ export function createTextStyleTab(container, deps = {}) {
   }
 
   function updateStrokeWidthLabel(strokeWidth) {
-    if (els.strokeWidthValue) els.strokeWidthValue.textContent = `${strokeWidth} px`;
+    if (els.strokeWidthValue) els.strokeWidthValue.textContent = `${Math.round(Number(strokeWidth) * 100) / 100} px`;
   }
 
   /** 把给定外观值写入控件（不改变 state） */
@@ -714,73 +654,6 @@ export function createTextStyleTab(container, deps = {}) {
     setStatus(tr('textStyle.resetDefault.failed', undefined, '恢复默认失败，已回滚'), 'error');
   }
 
-  /* --------------------------- 更新 / 外链 --------------------------- */
-  function setUpdateStatus(text, stateName) {
-    if (!els.updateStatus) return;
-    els.updateStatus.textContent = typeof text === 'string' ? text : '';
-    if (stateName) els.updateStatus.setAttribute('data-state', stateName);
-    else els.updateStatus.removeAttribute('data-state');
-  }
-
-  function setReleaseVisible(show) {
-    if (!els.openRelease) return;
-    if (show) els.openRelease.removeAttribute('hidden');
-    else els.openRelease.setAttribute('hidden', '');
-  }
-
-  function renderUpdateResult(result) {
-    state.lastUpdateResult = result && typeof result === 'object' ? result : null;
-    const status = result && typeof result === 'object' ? result.status : 'error';
-    if (status === 'update') {
-      const latest = typeof result.latestVersion === 'string' ? result.latestVersion : '';
-      setUpdateStatus(tr('textStyle.update.available', { version: latest }, `有新版本 v${latest}`), 'ok');
-      setReleaseVisible(true);
-    } else if (status === 'latest') {
-      setUpdateStatus(tr('textStyle.update.latest', undefined, '已是最新'), 'ok');
-      setReleaseVisible(false);
-    } else {
-      setUpdateStatus(tr('textStyle.update.error', undefined, '网络失败'), 'error');
-      setReleaseVisible(false);
-    }
-  }
-
-  async function handleCheckUpdate() {
-    if (state.destroyed || state.checkingUpdate) return;
-    state.checkingUpdate = true;
-    if (els.checkUpdate) els.checkUpdate.disabled = true;
-    setUpdateStatus(tr('textStyle.update.checking', undefined, '检查中…'));
-    setReleaseVisible(false);
-
-    let result = null;
-    try {
-      if (bridgeObj && typeof bridgeObj.checkLatestRelease === 'function') {
-        result = await bridgeObj.checkLatestRelease();
-      }
-    } catch (_) {
-      result = null;
-    }
-    state.checkingUpdate = false;
-    if (els.checkUpdate) els.checkUpdate.disabled = false;
-    if (state.destroyed) return;
-    renderUpdateResult(result);
-  }
-
-  async function openExternal(url) {
-    let ok = false;
-    try {
-      if (bridgeObj && typeof bridgeObj.openExternalUrl === 'function') {
-        ok = (await bridgeObj.openExternalUrl(url)) === true;
-      }
-    } catch (_) {
-      ok = false;
-    }
-    if (state.destroyed) return;
-    if (ok) setStatus(tr('textStyle.link.opened', undefined, '已在浏览器打开'), 'ok');
-    else setStatus(tr('textStyle.link.failed', undefined, '无法打开浏览器链接'), 'error');
-  }
-
-  async function handleOpenAuthor() { await openExternal(AUTHOR_URL); }
-  async function handleOpenRelease() { await openExternal(RELEASE_URL); }
 
   /* --------------------------- 数据加载 / 语言 --------------------------- */
   async function loadPrefs() {
@@ -853,7 +726,7 @@ export function createTextStyleTab(container, deps = {}) {
     renderFontHint();
     refreshResetLabel();
     applyPreview(true);
-    if (state.lastUpdateResult) renderUpdateResult(state.lastUpdateResult);
+
   }
 
   /* --------------------------- 事件绑定 --------------------------- */
@@ -877,18 +750,6 @@ export function createTextStyleTab(container, deps = {}) {
       void handleResetDefault();
     });
 
-    on(els.openAuthor, 'click', (ev) => {
-      if (ev && typeof ev.preventDefault === 'function') ev.preventDefault();
-      void handleOpenAuthor();
-    });
-    on(els.checkUpdate, 'click', (ev) => {
-      if (ev && typeof ev.preventDefault === 'function') ev.preventDefault();
-      void handleCheckUpdate();
-    });
-    on(els.openRelease, 'click', (ev) => {
-      if (ev && typeof ev.preventDefault === 'function') ev.preventDefault();
-      void handleOpenRelease();
-    });
   }
 
   function subscribeLanguage() {
@@ -932,9 +793,7 @@ export function createTextStyleTab(container, deps = {}) {
     getPersisted: () => ({ ...state.persisted }),
     flushPendingSave: flush,
     resetToDefaults: handleResetDefault,
-    checkForUpdates: handleCheckUpdate,
-    openAuthor: handleOpenAuthor,
-    openRelease: handleOpenRelease,
+
     getLanguage: () => { try { return getLanguage(); } catch (_) { return 'zh'; } }
   };
 }

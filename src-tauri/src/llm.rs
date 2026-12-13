@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tauri::AppHandle;
+use tauri::{AppHandle, Emitter};
 
 /// 聊天请求超时上限（非功能性验收：60s）。
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
@@ -134,11 +134,13 @@ pub(crate) fn mask_api_key(api_key: &str) -> String {
     let chars: Vec<char> = api_key.chars().collect();
     match chars.len() {
         0 => String::new(),
-        1..=8 => "****".to_string(),
+        // 短 key 不泄露长度：统一 8 个星号
+        1..=8 => "********".to_string(),
         len => {
             let prefix: String = chars[..4].iter().collect();
             let suffix: String = chars[len - 4..].iter().collect();
-            format!("{prefix}****{suffix}")
+            // 中段用 8 个星号（原先 4 个过短，几乎看不出被掩码）
+            format!("{prefix}********{suffix}")
         }
     }
 }
@@ -297,6 +299,15 @@ pub fn get_llm_config(app: AppHandle) -> LlmConfigView {
     }
 }
 
+/// 显式读取明文 API Key（仅供设置页「小眼睛」回显，前端调用 `invoke('get_llm_api_key')`）。
+///
+/// 与 `get_llm_config`（永远只给掩码）不同：本命令是前端**显式**动作才返回明文；
+/// 日志 / 错误信息绝不打印返回值，调用方也不得持久化或展示在非输入框位置。
+#[tauri::command]
+pub fn get_llm_api_key(app: AppHandle) -> String {
+    read_llm_config(&app).api_key
+}
+
 /// 局部更新并持久化 LLM 配置（RMW：仅替换 `llm` 节，其它键原样保留）。
 ///
 /// 语义（`C-LLM@1`）：`apiKey` 省略 = 保持原值；`apiKey == ""` = 清除；非空 = 更新。
@@ -424,6 +435,229 @@ pub async fn llm_chat(app: AppHandle, messages: Vec<ChatMessage>) -> LlmChatResu
         return fail_result("模型返回空内容");
     }
     ok_result(content)
+}
+
+// ---------------------------------------------------------------------------
+// 流式聊天（C-LLM-STREAM@1）：SSE 分片经事件推送到主窗口，前端边收边渲染
+// ---------------------------------------------------------------------------
+
+/// 流式分片事件名（与前端 `bridge.js` 的 `CHAT_STREAM_EVENT` 一致）。
+pub(crate) const EVENT_CHAT_STREAM: &str = "pet-chat-stream";
+/// 流式累计内容上限（字节）：防止模型异常输出撑爆前端气泡。
+const STREAM_MAX_BYTES: usize = 60_000;
+/// 流式请求整体超时：分片持续到达时也不无限挂起。
+const STREAM_REQUEST_TIMEOUT: Duration = Duration::from_secs(180);
+/// 连接超时：仅覆盖建连阶段。
+const STREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// 流式事件载荷：`delta` 分片与 `done` 终态互斥（终态带 `ok`/`content`/`error`）。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ChatStreamPayload {
+    request_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    delta: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    done: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ok: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    content: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+/// 向主窗口推送一个流式分片；窗口不存在时静默。
+fn emit_stream_delta(app: &AppHandle, request_id: &str, delta: &str) {
+    let _ = app.emit_to(
+        crate::MAIN_WINDOW_LABEL,
+        EVENT_CHAT_STREAM,
+        ChatStreamPayload {
+            request_id: request_id.to_string(),
+            delta: Some(delta.to_string()),
+            done: None,
+            ok: None,
+            content: None,
+            error: None,
+        },
+    );
+}
+
+/// 向主窗口推送流式终态（成功带 `content`，失败带 `error`）。
+fn emit_stream_done(
+    app: &AppHandle,
+    request_id: &str,
+    ok: bool,
+    content: Option<String>,
+    error: Option<String>,
+) {
+    let _ = app.emit_to(
+        crate::MAIN_WINDOW_LABEL,
+        EVENT_CHAT_STREAM,
+        ChatStreamPayload {
+            request_id: request_id.to_string(),
+            delta: None,
+            done: Some(true),
+            ok: Some(ok),
+            content,
+            error,
+        },
+    );
+}
+
+/// 流式发起 OpenAI 兼容对话（`stream=true`）。
+///
+/// * 未配置 / 消息为空 / requestId 为空 → 直接推送失败终态（不发网络请求）；
+/// * 分片以 `pet-chat-stream` 事件推送到主窗口：`{requestId, delta}`；
+/// * 结束推送终态：`{requestId, done:true, ok:true, content}` 或 `{..., ok:false, error}`；
+/// * 错误文本经脱敏截断，日志不含 messages / key。
+///
+/// 前端调用：`invoke('llm_chat_stream', { messages, requestId })`。
+#[tauri::command]
+pub async fn llm_chat_stream(
+    app: AppHandle,
+    messages: Vec<ChatMessage>,
+    request_id: Option<String>,
+) {
+    let request_id = request_id
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "stream-unknown".to_string());
+
+    let config = read_llm_config(&app);
+    if config.base_url.trim().is_empty() || config.model.trim().is_empty() || config.api_key.is_empty()
+    {
+        emit_stream_done(&app, &request_id, false, None, Some("未配置大模型".to_string()));
+        return;
+    }
+    if messages.is_empty() {
+        emit_stream_done(&app, &request_id, false, None, Some("消息为空".to_string()));
+        return;
+    }
+
+    let endpoint = chat_endpoint(&config.base_url);
+    let body = json!({
+        "model": config.model,
+        "messages": messages,
+        "stream": true,
+    });
+
+    let client = match reqwest::Client::builder()
+        .connect_timeout(STREAM_CONNECT_TIMEOUT)
+        .timeout(STREAM_REQUEST_TIMEOUT)
+        .build()
+    {
+        Ok(client) => client,
+        Err(_) => {
+            emit_stream_done(
+                &app,
+                &request_id,
+                false,
+                None,
+                Some("请求失败：HTTP 客户端初始化失败".to_string()),
+            );
+            return;
+        }
+    };
+
+    let response = match client
+        .post(&endpoint)
+        .bearer_auth(&config.api_key)
+        .json(&body)
+        .send()
+        .await
+    {
+        Ok(response) => response,
+        Err(err) => {
+            let detail = sanitize_detail(&err.to_string(), &config.api_key);
+            emit_stream_done(
+                &app,
+                &request_id,
+                false,
+                None,
+                Some(format!("请求失败：{}", if detail.is_empty() { "网络异常".to_string() } else { detail })),
+            );
+            return;
+        }
+    };
+
+    let status = response.status();
+    if !status.is_success() {
+        let text = response.text().await.unwrap_or_default();
+        let detail = sanitize_detail(&text, &config.api_key);
+        let message = if detail.is_empty() {
+            format!("HTTP {}", status.as_u16())
+        } else {
+            format!("HTTP {}：{}", status.as_u16(), detail)
+        };
+        emit_stream_done(&app, &request_id, false, None, Some(message));
+        return;
+    }
+
+    // 逐块读取：字节缓冲按行切分（避免多字节字符被分片截断后解码出错）
+    let mut response = response;
+    let mut buf: Vec<u8> = Vec::new();
+    let mut full = String::new();
+    let mut finished = false;
+
+    while !finished {
+        let chunk = match response.chunk().await {
+            Ok(Some(chunk)) => chunk,
+            Ok(None) => break,
+            Err(err) => {
+                let detail = sanitize_detail(&err.to_string(), &config.api_key);
+                let prefix = if full.is_empty() { "请求失败：" } else { "响应中断：" };
+                let message = if detail.is_empty() {
+                    format!("{prefix}网络异常")
+                } else {
+                    format!("{prefix}{detail}")
+                };
+                emit_stream_done(&app, &request_id, false, None, Some(message));
+                return;
+            }
+        };
+        buf.extend_from_slice(&chunk);
+
+        loop {
+            let Some(pos) = buf.iter().position(|b| *b == b'\n') else {
+                break;
+            };
+            let line_bytes: Vec<u8> = buf.drain(..=pos).collect();
+            let line = String::from_utf8_lossy(&line_bytes);
+            let line = line.trim_end_matches(|c| c == '\r' || c == '\n');
+            let Some(data) = line.strip_prefix("data:") else {
+                continue;
+            };
+            let data = data.trim();
+            if data.is_empty() {
+                continue;
+            }
+            if data == "[DONE]" {
+                finished = true;
+                break;
+            }
+            let Ok(value) = serde_json::from_str::<Value>(data) else {
+                continue;
+            };
+            let Some(delta) = value
+                .pointer("/choices/0/delta/content")
+                .and_then(Value::as_str)
+            else {
+                continue;
+            };
+            if delta.is_empty() || full.len() >= STREAM_MAX_BYTES {
+                continue;
+            }
+            full.push_str(delta);
+            emit_stream_delta(&app, &request_id, delta);
+        }
+    }
+
+    if full.trim().is_empty() {
+        emit_stream_done(&app, &request_id, false, None, Some("模型返回空内容".to_string()));
+    } else {
+        emit_stream_done(&app, &request_id, true, Some(full), None);
+    }
 }
 
 /// 读取 OpenAI 兼容端点提供的模型列表（`C-LLM@2.1` / `C-LLM@2.4`）。

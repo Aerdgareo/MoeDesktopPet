@@ -44,6 +44,14 @@ const PET_NAME_CONTROL_RE = /[\u0000-\u001f\u007f]/g;
 /** 角色名声明行（C-SYSTEM-PROMPT@1 冻结文本，必须逐字一致） */
 const NAME_LINE_ZH = '你叫{petName}。请始终以{petName}的身份和口吻回应。';
 const NAME_LINE_EN = 'Your name is {petName}. Always answer as {petName}.';
+/**
+ * 后续轮次的「精简」角色提示（一行）：同一会话已建立人设后，不再重复整段 systemPrompt 以省 token。
+ * 记忆摘要仍会在其后追加（若记忆开启）。
+ */
+const COMPACT_LINE_ZH = '你是{petName}，保持人设与语气。';
+const COMPACT_LINE_EN = 'You are {petName}. Keep your persona and tone.';
+/** 记忆变更广播通道：聊天窗 → 设置窗（用于对话记录实时刷新；双壳通用，最省） */
+const MEMORY_CHANGED_CHANNEL = 'moe:memory-changed';
 /** 长期记忆段落标签（C-SYSTEM-PROMPT@1 冻结文本） */
 const MEMORY_LABEL_ZH = '[长期记忆]';
 const MEMORY_LABEL_EN = '[Long-term memory]';
@@ -60,6 +68,14 @@ const HISTORY_MAX_ITEMS = 20;
 const HISTORY_CONTENT_MAX = 4000;
 /** 聊天输入最大 Unicode 码点数（与后端 send_chat_input 一致） */
 const CHAT_INPUT_MAX = 4000;
+
+/**
+ * 流式打字机节拍（ms）：每拍最多揭示若干个字符。
+ * 旧实现是「分片到达即整段刷出」，模型生成快时几乎瞬间整段出现——观感「流式输出太快」。
+ * 现在改为受控节奏：常规 1 字/拍（约 17 字/秒），积压多时小幅加速（上限 3 字/拍 ≈ 50 字/秒），
+ * 生成结束后再加速收尾，兼顾「能看清」与「不用等太久」。
+ */
+const STREAM_REVEAL_TICK_MS = 60;
 
 /** #rrggbb 颜色校验 */
 const COLOR_RE = /^#[0-9a-fA-F]{6}$/;
@@ -183,6 +199,75 @@ function composeSystemPrompt(petName, effectivePrompt, lang, memorySummary) {
 }
 
 /**
+ * 组装「精简」system 消息（同一会话后续轮次使用，节省 token）：
+ *  1. 一行角色提示（zh/en 按 lang 选择，`{petName}` 替换）；
+ *  2. 长期摘要非空时追加 `[长期记忆]` / `[Long-term memory]` 段（与完整版同格式）。
+ * 不再重复整段有效 systemPrompt。
+ *
+ * @param {string} petName 原始角色名（内部归一，空/非法 → Moe）
+ * @param {'zh'|'en'} lang 当前界面语言
+ * @param {string} [memorySummary] 长期摘要（未开启/为空则不追加）
+ * @returns {string} system 消息内容
+ */
+function composeCompactSystemPrompt(petName, lang, memorySummary) {
+  const name = normalizePetName(petName);
+  const isEn = lang === 'en';
+  const line = (isEn ? COMPACT_LINE_EN : COMPACT_LINE_ZH).split('{petName}').join(name);
+  const parts = [line];
+  const summary = typeof memorySummary === 'string' ? memorySummary.trim() : '';
+  if (summary) {
+    const label = isEn ? MEMORY_LABEL_EN : MEMORY_LABEL_ZH;
+    parts.push(`${label}\n${summary}`);
+  }
+  return parts.join('\n\n');
+}
+
+/**
+ * 判定本轮 system 是否应发「完整版」（首轮 / 会话重置），否则发精简一行。
+ *
+ * 触发完整版（reset）的条件，任一满足即可：
+ *  - 无上一轮状态（新会话 / 首轮）；
+ *  - 显式重置标记 `currState.reset === true`（清空会话等）；
+ *  - 换模型（`modelKey` 变化，来自 getLlmConfig 的 baseUrl+model）；
+ *  - 角色名（`petName`）变化（切换角色）；
+ *  - 有效提示词（`systemPrompt`）变化。
+ *
+ * 纯函数，便于单测；不做 IO。
+ *
+ * @param {null|{modelKey?:string,petName?:string,systemPrompt?:string}} prevState
+ * @param {{modelKey?:string,petName?:string,systemPrompt?:string,reset?:boolean}} currState
+ * @returns {boolean} true=发完整版；false=发精简版
+ */
+function shouldSendFullPrompt(prevState, currState) {
+  if (!prevState || typeof prevState !== 'object') return true;
+  const curr = currState && typeof currState === 'object' ? currState : {};
+  if (curr.reset === true) return true;
+  if ((prevState.modelKey || '') !== (curr.modelKey || '')) return true;
+  if ((prevState.petName || '') !== (curr.petName || '')) return true;
+  if ((prevState.systemPrompt || '') !== (curr.systemPrompt || '')) return true;
+  return false;
+}
+
+/**
+ * 广播「记忆已变更」通知到设置窗（BroadcastChannel；不可用 / 无接收者时静默）。
+ * 载荷不含聊天正文，仅类型与时间戳；聊天结果不依赖广播是否成功。
+ */
+function broadcastMemoryChanged() {
+  if (typeof BroadcastChannel !== 'function') return;
+  let channel = null;
+  try {
+    channel = new BroadcastChannel(MEMORY_CHANGED_CHANNEL);
+    channel.postMessage({ type: 'memory-changed', at: Date.now() });
+  } catch (_) {
+    /* 广播失败不影响聊天结果（仅影响列表实时刷新） */
+  } finally {
+    if (channel) {
+      try { channel.close(); } catch (_) { /* 忽略 */ }
+    }
+  }
+}
+
+/**
  * 归一记忆状态（C-MEMORY@1 consumer 侧防御；异常/非对象 → 视为关闭且空摘要）。
  * 仅 `enabled === true` 视为开启；history 只保留合法 role/非空 content，最多最近 200 条。
  * @param {*} value
@@ -241,7 +326,7 @@ function memoryContext(state) {
  *   resolveBubblePrefix?: (petName:string)=>Promise<string>,
  *   getLanguage?: () => 'zh'|'en'
  * }} deps
- * @returns {{start:()=>void, stop:()=>void, history:()=>Array<{role:'user'|'assistant',content:string}>, getHistory:()=>Array<{role:'user'|'assistant',content:string}>}}
+ * @returns {{start:()=>void, stop:()=>void, history:()=>Array<{role:'user'|'assistant',content:string}>, getHistory:()=>Array<{role:'user'|'assistant',content:string}>, resetSession:()=>void}}
  */
 function createChatController(deps = {}) {
   const bubble = deps.bubble || null;
@@ -317,6 +402,13 @@ function createChatController(deps = {}) {
   let historyList = [];
   let busy = false;
   let started = false;
+  /**
+   * 上一轮用于「会话连续性」判定的状态；null 表示新会话首轮。
+   * @type {null|{modelKey:string,petName:string,systemPrompt:string}}
+   */
+  let lastPromptState = null;
+  /** 显式重置标记：置 true 后下一轮强制发完整 system（消费后清除） */
+  let pendingReset = false;
   /** @type {null|(()=>void)} */
   let unsubscribe = null;
 
@@ -356,13 +448,36 @@ function createChatController(deps = {}) {
         { role: 'user', content: truncateByCodePoints(userText, HISTORY_CONTENT_MAX) },
         { role: 'assistant', content: truncateByCodePoints(assistantText, HISTORY_CONTENT_MAX) }
       ]);
-      if (ok !== true) {
+      if (ok === true) {
+        // 记忆写入成功 → 广播通知设置窗实时刷新「对话历史 / 长期记忆」（无需重开设置窗）
+        broadcastMemoryChanged();
+      } else {
         console.warn('[chatController] appendMemoryItems 未确认成功');
       }
     } catch (_) {
       // 静默降级（可重试/下次启动可能缺该轮，但不影响本次聊天结果）
       console.warn('[chatController] appendMemoryItems 失败');
     }
+  }
+
+  /**
+   * 读取当前模型标识（用于「换模型」判定）：`baseUrl|model`。
+   * bridge.getLlmConfig 缺失或异常 → 返回空串（视为未知，不因模型维度触发重置）。
+   * 注意：只读掩码视图，永不接触明文 key。
+   * @returns {Promise<string>}
+   */
+  async function readModelKey() {
+    try {
+      if (bridge && typeof bridge.getLlmConfig === 'function') {
+        const cfg = await bridge.getLlmConfig();
+        if (cfg && typeof cfg === 'object') {
+          const baseUrl = typeof cfg.baseUrl === 'string' ? cfg.baseUrl : '';
+          const model = typeof cfg.model === 'string' ? cfg.model : '';
+          return `${baseUrl}|${model}`;
+        }
+      }
+    } catch (_) { /* 视为未知模型 */ }
+    return '';
   }
 
   /** 安全读取 chatPrefs（异步归一；任何异常回退默认） */
@@ -421,19 +536,29 @@ function createChatController(deps = {}) {
     }
 
     busy = true;
+    /** 打字机定时器清理钩子（流式阶段赋值；异常/结束时统一停掉，避免残留绘制） */
+    let revealCleanup = null;
     try {
       const prefs = await readPrefs();
       // 每次请求现读记忆状态：设置窗删除/清空后，下一轮立即生效
       const memory = await readMemoryState();
       const lang = resolveLanguage();
+      const modelKey = await readModelKey();
 
-      // 首条 system：角色名声明 + 有效提示词（含 {petName} 替换）+ 长期摘要（仅记忆开启）
-      const systemContent = composeSystemPrompt(
-        prefs.petName,
-        prefs.systemPrompt,
-        lang,
-        memory.enabled ? memory.summary : ''
-      );
+      // 会话连续性判定：首轮/换模型/改角色/改提示词/显式重置 → 完整；否则精简一行（省 token）
+      const currState = {
+        modelKey,
+        petName: prefs.petName,
+        systemPrompt: prefs.systemPrompt,
+        reset: pendingReset
+      };
+      const sendFullPrompt = shouldSendFullPrompt(lastPromptState, currState);
+      const memorySummary = memory.enabled ? memory.summary : '';
+
+      // system：完整版=角色名声明+有效提示词+长期摘要；精简版=一行角色提示+长期摘要
+      const systemContent = sendFullPrompt
+        ? composeSystemPrompt(prefs.petName, prefs.systemPrompt, lang, memorySummary)
+        : composeCompactSystemPrompt(prefs.petName, lang, memorySummary);
 
       // 上下文真源：记忆开启 → 持久化历史最近 historyLimit 条；关闭 → 会话历史（≤20）
       const context = memory.enabled ? memoryContext(memory) : historyList.slice();
@@ -445,9 +570,111 @@ function createChatController(deps = {}) {
       }
       messages.push({ role: 'user', content: text });
 
+      // 气泡样式只解析一次：流式分片直接复用，避免每帧读语言/配置
+      const prefix = await resolveBubblePrefix(prefs.petName);
+      const bubbleStyle = buildBubbleStyle(prefs, prefix);
+      /** 已接收的流式全文（生成端真源） */
+      let streamedText = '';
+      /** 已揭示到气泡的字符数（显示端进度，由打字机节拍推进） */
+      let revealedLen = 0;
+      /** 打字机定时器（每拍揭示若干字；null = 未在跑） */
+      let revealTimer = null;
+      /** 本次是否走了流式通道（非流式结果直接整段显示，不走打字机） */
+      let usedStream = false;
+      /** 最近一次把主窗提到置顶层的时间（流式期间约 1s 复查一次，防输入条重新压上来） */
+      let lastRaiseAt = 0;
+      /** 最近一次绘制时间（节流：约 60ms 一帧，避免每字符重排） */
+      let lastPaintAt = 0;
+
+      /**
+       * 渲染当前流式文本（force=true 时忽略节流，用于最终收尾）。
+       * @param {string} text
+       * @param {boolean} [force]
+       */
+      function paintBubble(text, force) {
+        const now = Date.now();
+        if (!force && now - lastPaintAt < 60) return;
+        lastPaintAt = now;
+        if (bridge && typeof bridge.raisePetWindow === 'function' && now - lastRaiseAt > 1000) {
+          lastRaiseAt = now;
+          // 气泡要压在聊天输入条窗口之上：显示前/流式期间重新断言主窗置顶（失败不影响渲染）
+          try { bridge.raisePetWindow(); } catch (_) { /* 静默 */ }
+        }
+        try {
+          if (bubble && typeof bubble.show === 'function') {
+            bubble.show(prefs.petName, text, bubbleStyle);
+          }
+        } catch (_) { /* 气泡渲染失败不影响结果回传 */ }
+      }
+
+      /** 停掉打字机定时器（幂等） */
+      function stopReveal() {
+        if (revealTimer) {
+          clearTimeout(revealTimer);
+          revealTimer = null;
+        }
+      }
+      revealCleanup = stopReveal;
+
+      /**
+       * 打字机节拍：按 STREAM_REVEAL_TICK_MS 揭示 1~3 个字符。
+       * 生成速度大于揭示速度时按积压量小幅加速（上限 3 字/拍 ≈ 50 字/秒），
+       * 保证仍然是「逐字出现」，而不是整段瞬刷。
+       */
+      function tickReveal() {
+        revealTimer = null;
+        const total = streamedText.length;
+        if (revealedLen < total) {
+          const backlog = total - revealedLen;
+          const step = backlog > 300 ? 3 : backlog > 100 ? 2 : 1;
+          revealedLen = Math.min(total, revealedLen + step);
+          paintBubble(streamedText.slice(0, revealedLen), true);
+        }
+        if (revealedLen < total) revealTimer = setTimeout(tickReveal, STREAM_REVEAL_TICK_MS);
+      }
+
+      /** 有新分片时确保打字机在跑（已在跑则不重复排期） */
+      function ensureReveal() {
+        if (revealTimer) return;
+        if (revealedLen >= streamedText.length) return;
+        revealTimer = setTimeout(tickReveal, STREAM_REVEAL_TICK_MS);
+      }
+
+      /**
+       * 生成结束后等待「已接收文本」全部揭示完（约 30 拍内跑完，避免长文收尾太久）。
+       * @returns {Promise<void>}
+       */
+      function drainReveal() {
+        stopReveal();
+        return new Promise((resolve) => {
+          const finish = () => {
+            revealTimer = null;
+            const total = streamedText.length;
+            if (revealedLen >= total) { resolve(); return; }
+            const backlog = total - revealedLen;
+            const step = Math.min(12, Math.max(6, Math.ceil(backlog / 30)));
+            revealedLen = Math.min(total, revealedLen + step);
+            paintBubble(streamedText.slice(0, revealedLen), true);
+            revealTimer = setTimeout(finish, STREAM_REVEAL_TICK_MS);
+          };
+          finish();
+        });
+      }
+
       /** @type {{ok:true,content:string}|{ok:false,error:string}} */
       let result;
-      if (bridge && typeof bridge.llmChat === 'function') {
+      if (bridge && typeof bridge.llmChatStream === 'function') {
+        // usedStream 在 L582 已用 let 声明：本次走流式，成功后需等打字机收尾
+        usedStream = true;
+        // 流式：分片只入缓冲，由打字机节拍逐字揭示（避免「输出太快、瞬间刷屏」）
+        result = await bridge.llmChatStream(messages, {
+          onDelta: (delta) => {
+            if (typeof delta !== 'string' || !delta) return;
+            streamedText += delta;
+            ensureReveal();
+          }
+        });
+      } else if (bridge && typeof bridge.llmChat === 'function') {
         result = await bridge.llmChat(messages);
       } else {
         result = { ok: false, error: '当前环境不支持聊天' };
@@ -456,14 +683,12 @@ function createChatController(deps = {}) {
       if (result && result.ok === true && typeof result.content === 'string' && result.content.trim()) {
         const content = result.content;
 
-        // 渲染气泡（C-BUBBLE@3：7 字段样式 + 完整前缀由 controller 传入；strokeWidth=0 无描边）
-        try {
-          if (bubble && typeof bubble.show === 'function') {
-            // 先按主窗最新配置解析语言前缀（R14.4：其它窗口切换语言后无需 focus 也生效）
-            const prefix = await resolveBubblePrefix(prefs.petName);
-            bubble.show(prefs.petName, content, buildBubbleStyle(prefs, prefix));
-          }
-        } catch (_) { /* 气泡渲染失败不影响结果回传 */ }
+        // 以完整内容为真源：流式时等打字机把余量逐字揭示完，再整段覆盖收尾（不瞬间跳满）
+        streamedText = content;
+        if (usedStream) await drainReveal();
+
+        // 渲染气泡（C-BUBBLE@3：7 字段样式 + 完整前缀；最终全文覆盖流式残留）
+        paintBubble(content, true);
 
         // 写回：记忆开启 → 持久化（会话历史不重复追加，下轮从记忆读取）；
         //       记忆关闭 → 仅会话历史（≤20），不读/写 memory
@@ -477,11 +702,24 @@ function createChatController(deps = {}) {
           trimHistory();
         }
 
+        // 会话推进：记录本轮状态，后续轮次默认发精简 system（失败不推进，保持完整）
+        lastPromptState = {
+          modelKey: currState.modelKey,
+          petName: currState.petName,
+          systemPrompt: currState.systemPrompt
+        };
+        pendingReset = false;
+
         // 先上报历史镜像，再回传结果
         await reportLog();
         await reportResult({ requestId, ok: true, content });
       } else {
         const error = sanitizeError(result && result.error);
+        // 失败：先停掉打字机，再撤掉流式残留气泡（保持「失败不出气泡」的既有语义）
+        stopReveal();
+        if (streamedText) {
+          try { if (bubble && typeof bubble.hide === 'function') bubble.hide(); } catch (_) { /* 忽略 */ }
+        }
         // 失败：不渲染气泡、不追加历史/记忆；toast 显示脱敏错误
         try { notify(error); } catch (_) { /* 忽略 toast 异常 */ }
         await reportResult({ requestId, ok: false, error });
@@ -492,6 +730,8 @@ function createChatController(deps = {}) {
       try { notify(error); } catch (_) { /* 忽略 */ }
       await reportResult({ requestId, ok: false, error });
     } finally {
+      // revealCleanup 已在上方 let 声明，流式阶段赋值为 stopReveal；此处兜底停表
+      if (revealCleanup) revealCleanup();
       busy = false;
     }
   }
@@ -534,9 +774,25 @@ function createChatController(deps = {}) {
      */
     getHistory() {
       return historyList.map((item) => ({ role: item.role, content: item.content }));
+    },
+    /**
+     * 重置会话：清空内存历史并令下一轮强制发送「完整」system（首轮语义）。
+     * 供「清空会话」等入口调用；幂等。记忆开启时的持久化历史由记忆模块单独清空。
+     */
+    resetSession() {
+      historyList = [];
+      lastPromptState = null;
+      pendingReset = true;
     }
   };
 }
 
-export { createChatController, composeSystemPrompt, normalizeMemoryState, DEFAULT_CHAT_PREFS };
+export {
+  createChatController,
+  composeSystemPrompt,
+  composeCompactSystemPrompt,
+  shouldSendFullPrompt,
+  normalizeMemoryState,
+  DEFAULT_CHAT_PREFS
+};
 export default createChatController;

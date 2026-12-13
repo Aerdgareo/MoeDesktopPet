@@ -23,7 +23,7 @@
 //!   空格 / 中文 / 逗号 / 连字符 / 引号（过滤 `;{}` 等）；
 //! * `bubbleFontSize`：整数；缺失 / 非法 → `18`（旧默认 `16` 读取期迁移为 `18`）；
 //!   `<12` → `12`；`>48` → `48`；
-//! * `bubbleStrokeWidth`：非有限数 → `0.4`（旧默认 `1.5` 读取期迁移为 `0.4`）；先钳 `0..4`，
+//! * `bubbleStrokeWidth`：非有限数 → `0.4`（旧默认 `1.5` 读取期迁移为 `0.4`）；先钳 `0..2`，
 //!   再 `min(value, fontSize/8)`；保留 1 位小数；`0` 合法（无描边）。（`C-CHAT-PREFS@3`）
 
 use std::fs;
@@ -61,7 +61,7 @@ const LEGACY_DEFAULT_BUBBLE_STROKE_WIDTH: f64 = 1.5;
 /// 描边宽度下限（`0` 表示无描边、无描边阴影）。
 const MIN_BUBBLE_STROKE_WIDTH: f64 = 0.0;
 /// 描边宽度上限（大于此值一律钳制到 `4`）。
-const MAX_BUBBLE_STROKE_WIDTH: f64 = 4.0;
+const MAX_BUBBLE_STROKE_WIDTH: f64 = 2.0;
 
 /// 中文默认系统提示词（`C-SYSTEM-PROMPT@1`，必须逐字使用）。
 pub const DEFAULT_SYSTEM_PROMPT_ZH: &str =
@@ -226,10 +226,10 @@ fn normalize_bubble_font_size(raw: Option<i64>) -> i64 {
 ///
 /// ```text
 /// if typeof raw !== number || !isFinite(raw): raw = 0.4
-/// w = clamp(raw, 0, 4)
+/// w = clamp(raw, 0, 2)
 /// fs = validFontSize(fontSize)  // 12..48 整数，非法→18
 /// w = min(w, fs / 8)
-/// return Math.round(w * 10) / 10
+/// return Math.round(w * 100) / 100
 /// ```
 ///
 /// `raw = Some(0.0)` 合法（无描边）；`None` 与非有限数一律回退默认 `0.4`。
@@ -242,7 +242,7 @@ fn normalize_stroke_width(raw: Option<f64>, font_size: i64) -> f64 {
     let width = value
         .clamp(MIN_BUBBLE_STROKE_WIDTH, MAX_BUBBLE_STROKE_WIDTH)
         .min(font_size as f64 / 8.0);
-    (width * 10.0).round() / 10.0
+    (width * 100.0).round() / 100.0
 }
 
 /// 读取期字号迁移：字段值等于旧默认 `16` → 新默认 `18`；缺失 / 非法 → 新默认；
@@ -292,12 +292,20 @@ fn resolve_system_prompt(stored: &str, ui_language: &str) -> String {
 
 /// `bubbleFontFamily` 归一化：trim；空 → 默认；≤64 字符；仅允许字母 / 数字 / 空格 /
 /// 中文 / 逗号 / 连字符 / 引号（`is_alphanumeric` 覆盖中文与数字），过滤 `;{}` 等注入字符。
+///
+/// 额外：注册表字体别名（`Microsoft YaHei & Microsoft YaHei UI`）中的 `&` 会被过滤掉，
+/// 拼成不存在的族名导致「换字体没效果」；故先截断到首个 `&` 之前再过滤，并折叠连续空白。
 fn normalize_bubble_font_family(raw: &str) -> String {
-    let filtered: String = raw
+    let head = match raw.find(['&', '＆']) {
+        Some(idx) => &raw[..idx],
+        None => raw,
+    };
+    let filtered: String = head
         .chars()
         .filter(|c| c.is_alphanumeric() || matches!(c, ' ' | ',' | '-' | '\'' | '"'))
         .collect();
-    let trimmed = filtered.trim();
+    let collapsed = filtered.split_whitespace().collect::<Vec<_>>().join(" ");
+    let trimmed = collapsed.trim();
     if trimmed.is_empty() {
         return DEFAULT_BUBBLE_FONT_FAMILY.to_string();
     }
@@ -934,7 +942,7 @@ mod tests {
         assert_eq!(normalize_stroke_width(None, 16), 0.4);
         assert_eq!(normalize_stroke_width(Some(f64::NAN), 16), 0.4);
         assert_eq!(normalize_stroke_width(Some(f64::INFINITY), 16), 0.4);
-        // 0..4 夹取
+        // 0..2 夹取
         assert_eq!(normalize_stroke_width(Some(-1.0), 16), 0.0);
         assert_eq!(normalize_stroke_width(Some(0.0), 16), 0.0);
         assert_eq!(normalize_stroke_width(Some(9.0), 16), 2.0);

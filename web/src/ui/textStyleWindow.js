@@ -17,7 +17,7 @@
  *   1. 「标题栏 + 左侧竖向子导航（外观 / 关于）+ 右侧内容」偏好设置形态；
  *      导航切换仅切 `hidden`，不重建窗口、不重置输入；
  *   2. 外观页读取 5 个样式字段（内色/外色/字号/字体/描边宽度），实时预览与编辑；
- *   3. 描边滑条 0–4（step 0.1），字号变化时按 normalizeStrokeWidth 重新钳制（≤4 且 ≤字号/8）；
+ *   3. 描边滑条 0–2（step 0.05），字号变化时按 normalizeStrokeWidth 重新钳制（≤2 且 ≤字号/8）；
  *      预览与主气泡同式：0 → 无描边/无阴影；>0 → 外色描边 + 8 向 text-shadow；
  *   4. 编辑防抖（300ms）后仅提交「变化字段」（白名单 5 字段）到 setChatPrefs，并实时刷新预览；
  *   5. 关于页：作者 GitHub、检查更新（update/latest/error 三态）、打开发布页；
@@ -47,10 +47,10 @@ const DEFAULT_STROKE_COLOR = '#000000';
 const DEFAULT_FONT_FAMILY = 'Microsoft YaHei';
 const DEFAULT_STROKE_WIDTH = 1.5;
 
-/** 描边滑条区间（0–4，step 0.1） */
+/** 描边滑条区间（0–2，step 0.05：上限 2px，步进更细） */
 const STROKE_WIDTH_MIN = 0;
-const STROKE_WIDTH_MAX = 4;
-const STROKE_WIDTH_STEP = 0.1;
+const STROKE_WIDTH_MAX = 2;
+const STROKE_WIDTH_STEP = 0.05;
 
 /** 字体名最大码点数（与 bridge 归一化一致） */
 const FONT_FAMILY_MAX = 64;
@@ -327,7 +327,11 @@ function normalizeFontSize(value, fallback = DEFAULT_FONT_SIZE) {
  */
 function normalizeFontFamily(value) {
   if (typeof value !== 'string') return DEFAULT_FONT_FAMILY;
-  const filtered = value.replace(FONT_DISALLOWED_RE, '').trim();
+  // 注册表字体别名（`Microsoft YaHei & Microsoft YaHei UI`）里的 `&` 会让 CSS 整条失效，
+  // 只保留首个 `&` 之前的族名（与 bridge / bubble / 后端同式）
+  const cut = value.search(/[&＆]/);
+  const head = cut === -1 ? value : value.slice(0, cut);
+  const filtered = head.replace(FONT_DISALLOWED_RE, '').trim();
   const chars = Array.from(filtered);
   const truncated = chars.length > FONT_FAMILY_MAX ? chars.slice(0, FONT_FAMILY_MAX).join('') : filtered;
   return truncated || DEFAULT_FONT_FAMILY;
@@ -599,7 +603,7 @@ export function createTextStyleWindow(options = {}) {
   function updateStrokeWidthLabel(strokeWidth) {
     if (!els.strokeWidthValue) return;
     try {
-      els.strokeWidthValue.textContent = `${strokeWidth} px`;
+      els.strokeWidthValue.textContent = `${Math.round(Number(strokeWidth) * 100) / 100} px`;
     } catch (_) {
       /* 忽略 */
     }

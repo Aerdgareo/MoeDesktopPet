@@ -71,9 +71,11 @@
         <button id="tab-llm-btn" class="settings-nav-item" type="button" data-tab="llm" role="tab" aria-selected="false" aria-controls="tab-llm" data-i18n="settings.nav.llm">大模型</button>
         <!-- 第四个导航页：对话与记忆（C-SETTINGS-NAV@1），懒加载 memoryTab.js -->
         <button id="tab-memory-btn" class="settings-nav-item" type="button" data-tab="memory" role="tab" aria-selected="false" aria-controls="tab-memory" data-i18n="settings.nav.memory">对话与记忆</button>
+        <!-- 关于页：应用版本 / 作者 GitHub / 检查更新 / 许可（懒加载 aboutTab.js） -->
+        <button id="tab-about-btn" class="settings-nav-item" type="button" data-tab="about" role="tab" aria-selected="false" aria-controls="tab-about" data-i18n="settings.nav.about">关于</button>
       </nav>
 
-      <!-- 右侧内容区：四个页签面板（显隐/懒加载/ready 条/清理逻辑由 settings/main.js 维持不变） -->
+      <!-- 右侧内容区：六个页签面板（显隐/懒加载/ready 条/清理逻辑由 settings/main.js 维持不变） -->
       <main class="settings-body">
         <!-- 通用页签：由 main.js 委派 settingsPanel + remote 适配器内联构建 -->
         <section id="tab-general" class="settings-panel" data-tab-panel="general" role="tabpanel" aria-labelledby="tab-general-btn"></section>
@@ -89,6 +91,9 @@
 
         <!-- 对话与记忆页签：由 main.js 动态 import memoryTab.js 挂载（缺失时降级；模块由 T8 提供） -->
         <section id="tab-memory" class="settings-panel" data-tab-panel="memory" role="tabpanel" aria-labelledby="tab-memory-btn" hidden></section>
+
+        <!-- 关于页签：由 main.js 动态 import aboutTab.js 挂载（缺失时降级） -->
+        <section id="tab-about" class="settings-panel" data-tab-panel="about" role="tabpanel" aria-labelledby="tab-about-btn" hidden></section>
       </main>
     </div>
 
